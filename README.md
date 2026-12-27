@@ -160,7 +160,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 35 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
+`cargo test` → 37 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified behaviour
 

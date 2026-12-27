@@ -20,7 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The seeded example group is now generic (`Example project` / `g_example`, working directory `~/example-project`) instead of a project-specific name, so a first-run config makes sense for any user.
 
 ### Fixed
-- The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears (button laid out right-to-left so the field fits exactly; panel capped at 520 px).
+- The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears: the button and field are laid out right-to-left in one row so the field takes the exact remaining width (panel capped at 520 px). Added a headless egui test asserting the panel width stays stable while the search text changes.
+- The sidebar search box keeps focus after the first typed character: it now has a stable egui id, so the appearing "Clear" button no longer changes the auto-id and drops focus. Added a headless egui test typing "pull" one character per frame.
 - The Start Menu shortcut no longer forces `--gui`: it starts the tray daemon so the tray icon appears; if PullPilot is already running, launching it again opens or focuses the editor instead of exiting silently.
 - **Quit PullPilot** in the tray menu now also closes an open editor window (posted as `WM_CLOSE` so a pending config save is flushed first) instead of leaving the GUI process running.
 - `--gui` now only focuses a window owned by `pullpilot.exe`; another application whose title contains "PullPilot" (for example an editor opened on the repo folder) can no longer swallow the editor launch.

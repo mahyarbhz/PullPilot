@@ -72,6 +72,39 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Search field + Clear button on one line. The button is laid out first from
+/// the right so the field gets the exact remaining width; a fixed subtraction
+/// overflows the resizable panel, and egui widens the panel every frame.
+fn search_row(ui: &mut egui::Ui, search: &mut String) {
+    // Constrain the child to one row: `ui.with_layout` would take the whole
+    // remaining panel height here, centre the field vertically and push every
+    // widget after it out of view.
+    let row_height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), row_height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            if !search.is_empty()
+                && ui
+                    .add(egui::Button::new("Clear").small())
+                    .on_hover_text("Clear the search")
+                    .clicked()
+            {
+                search.clear();
+            }
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    // Stable id: adding the Clear button changes the auto-id
+                    // sequence and would otherwise drop focus after the first
+                    // typed character.
+                    .id(egui::Id::new("pullpilot_sidebar_search"))
+                    .desired_width(ui.available_width())
+                    .hint_text("Search actions, groups, commands"),
+            );
+        },
+    );
+}
+
 /// Which actions of each group are visible for a lowercase search query:
 /// `None` hides the group, `Some(indices)` shows the group with those actions.
 /// An empty query shows everything; a group-name match shows all its actions;
@@ -408,28 +441,7 @@ impl PullPilotApp {
             });
         });
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            // Lay out the Clear button first (right-to-left) so it takes its real
-            // width and the search field fills what is left; otherwise the button
-            // overflows the panel by a few pixels and egui keeps widening the
-            // resizable side panel every frame.
-            if !self.search.is_empty()
-                && ui
-                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Button::new("Clear").small())
-                            .on_hover_text("Clear the search")
-                            .clicked()
-                    })
-                    .inner
-            {
-                self.search.clear();
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(ui.available_width())
-                    .hint_text("Search actions, groups, commands"),
-            );
-        });
+        search_row(ui, &mut self.search);
         ui.separator();
         if self.config.groups.is_empty() {
             ui.add_space(8.0);
@@ -1254,5 +1266,91 @@ mod tests {
         // no match anywhere
         let v = filter_groups(&groups, "zzz-nothing");
         assert!(v.iter().all(|x| x.is_none()));
+    }
+
+    #[test]
+    fn search_row_keeps_panel_width_stable_while_typing() {
+        let ctx = egui::Context::default();
+        let mut search = String::new();
+        let mut widths = Vec::new();
+        let mut heights_used = Vec::new();
+        for frame in 0..8 {
+            if frame == 3 {
+                search.push_str("pull");
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let resp = egui::SidePanel::left("search-row-test")
+                    .resizable(true)
+                    .default_width(320.0)
+                    .min_width(250.0)
+                    .max_width(520.0)
+                    .show(ctx, |ui| {
+                        let top = ui.cursor().top();
+                        search_row(ui, &mut search);
+                        let used = ui.cursor().top() - top;
+                        heights_used.push(used);
+                        // Content after the row must sit right below it, not be
+                        // pushed to the bottom of the panel.
+                        ui.separator();
+                    });
+                widths.push(resp.response.rect.width());
+            });
+        }
+        assert!((widths[0] - 320.0).abs() < 2.0, "widths: {widths:?}");
+        for w in &widths {
+            assert!(
+                (w - widths[0]).abs() < 0.5,
+                "panel width changed while typing: {widths:?}"
+            );
+        }
+        for h in &heights_used {
+            assert!(
+                *h > 16.0 && *h < 80.0,
+                "search row must be one line high, got {heights_used:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_box_keeps_focus_when_clear_button_appears() {
+        let ctx = egui::Context::default();
+        let mut search = String::new();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let draw = |ctx: &egui::Context, search: &mut String| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("search-focus-test").show(ctx, |ui| {
+                        search_row(ui, search);
+                    });
+                },
+            );
+        };
+        // First frame creates the widgets; then focus the search box like a click.
+        draw(&ctx, &mut search);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("pullpilot_sidebar_search")));
+        for ch in ["p", "u", "l", "l"] {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Text(ch.to_owned())],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::SidePanel::left("search-focus-test").show(ctx, |ui| {
+                    search_row(ui, &mut search);
+                });
+            });
+        }
+        assert_eq!(search, "pull");
     }
 }

@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Per-command enable/disable checkbox in the editor: an unchecked command stays in the list (dimmed) but is skipped by both the PowerShell and bash script generators. In `config.json` an enabled command stays a plain string and a disabled one is stored as `{"text": "...", "enabled": false}`; both forms load.
+- Search box above the sidebar actions list, matching group names, action names and command text (case-insensitive).
+- Duplicate command: a button on each command row and a right-click menu on command rows (**Duplicate command**, **Delete command**). A duplicate is inserted right below the original and keeps its enabled state.
 - Action duplication and a right-click menu on actions in the editor sidebar (**Duplicate**, **Run action**). A duplicate gets a new id, a ` copy` / ` copy 2` name, is inserted right below the original and becomes selected.
 - MIT license (`LICENSE`) with `license = "MIT"` in `Cargo.toml` and a License section in the README.
 - SSH blocks: a bare `ssh [options] host` line followed by more command lines now runs those lines on the remote host in one interactive login shell (`ssh -t user@host '"$SHELL" -lic …'`) instead of blocking in an interactive session. `-t` is inserted unless `-t`/`-T` is already present; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code fails the action. Works for local (PowerShell) and WSL (bash) actions.
@@ -17,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The seeded example group is now generic (`Example project` / `g_example`, working directory `~/example-project`) instead of a project-specific name, so a first-run config makes sense for any user.
 
 ### Fixed
+- The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears (button laid out right-to-left so the field fits exactly; panel capped at 520 px).
+- The Start Menu shortcut no longer forces `--gui`: it starts the tray daemon so the tray icon appears; if PullPilot is already running, launching it again opens or focuses the editor instead of exiting silently.
 - **Quit PullPilot** in the tray menu now also closes an open editor window (posted as `WM_CLOSE` so a pending config save is flushed first) instead of leaving the GUI process running.
 - `--gui` now only focuses a window owned by `pullpilot.exe`; another application whose title contains "PullPilot" (for example an editor opened on the repo folder) can no longer swallow the editor launch.
 

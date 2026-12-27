@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 The installer is per-user (no admin prompt):
 
 - installs to `%LOCALAPPDATA%\Programs\PullPilot`
-- Start Menu shortcut **PullPilot** (opens the editor) and an uninstaller
+- Start Menu shortcut **PullPilot** (starts the tray daemon; if it is already running, opens or focuses the editor) and an uninstaller
 - optional task **Start PullPilot automatically when I sign in** (default on) → `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PullPilot`
 - uninstall removes the files, shortcuts and the Run entry; `%APPDATA%\PullPilot\config.json` is kept
 
@@ -59,8 +59,8 @@ Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMS
   - **Start with Windows** (checkmark reflects the real registry state)
   - **Quit PullPilot** (closes the editor window if open and removes the tray icon)
 - **Editor → Actions**:
-  - left: groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder, right-click menu (**Duplicate**, **Run action**) and **➕ Add action**
-  - right: action name, **🗑 Delete action** (with confirmation), **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list with reorder/delete, and **▶ Run action**
+  - left: search box (filters groups and actions by group name, action name or command text); groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder, right-click menu (**Duplicate**, **Run action**) and **➕ Add action**
+  - right: action name, **🗑 Delete action** (with confirmation), **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list — each row has a checkbox to skip that command without deleting it, a duplicate button and a right-click menu (**Duplicate command**, **Delete command**), reorder/delete buttons — and **▶ Run action**
   - changes are saved automatically (`%APPDATA%\PullPilot\config.json`)
 - **Editor → Settings**:
   - **Startup**: Start PullPilot when I sign in (HKCU Run key)
@@ -70,7 +70,7 @@ Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMS
 
 ### How an action runs
 
-1. The action's non-empty commands are written to a script in `%LOCALAPPDATA%\PullPilot\runs\` — `run-*.ps1` (local) or `run-*.sh` (WSL). Old scripts are pruned after N days (default 7).
+1. The action's non-empty *enabled* commands (unchecked commands are skipped) are written to a script in `%LOCALAPPDATA%\PullPilot\runs\` — `run-*.ps1` (local) or `run-*.sh` (WSL). Old scripts are pruned after N days (default 7).
 2. Windows Terminal is opened with a tab titled `PullPilot · Group / Action`:
    - local: `wt -w new new-tab --title … powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File run-….ps1`
    - WSL: `wt -w new new-tab --title … wsl.exe -d Ubuntu -- bash -l /mnt/c/.../run-….sh`
@@ -160,7 +160,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 32 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
+`cargo test` → 35 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified behaviour
 

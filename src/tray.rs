@@ -393,9 +393,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 pub fn run() {
     unsafe {
         // Single instance: the mutex is intentionally kept for the process lifetime.
+        // Launching the exe again while the tray is already running opens (or
+        // focuses) the editor, so the Start Menu shortcut stays useful.
         if let Ok(handle) = CreateMutexW(None, false, w!("Local\\PullPilot.Tray")) {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);
+                open_gui();
                 return;
             }
             let _ = handle;

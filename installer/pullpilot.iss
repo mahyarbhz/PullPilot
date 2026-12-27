@@ -39,7 +39,7 @@ Name: "autostart"; Description: "Start {#AppName} automatically when I sign in";
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--gui"; Comment: "Open the PullPilot editor"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Start PullPilot in the system tray (or open the editor if it is already running)"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
 [Registry]

@@ -8,12 +8,13 @@ use crate::config::{Action, Group, Settings};
 use crate::util;
 use crate::wsl;
 
-/// Commands of an action, trimmed, blank lines dropped.
+/// Enabled commands of an action, trimmed, blank lines dropped.
 pub fn clean_commands(action: &Action) -> Vec<String> {
     action
         .commands
         .iter()
-        .map(|c| c.trim().to_string())
+        .filter(|c| c.enabled)
+        .map(|c| c.text.trim().to_string())
         .filter(|c| !c.is_empty())
         .collect()
 }
@@ -637,7 +638,7 @@ mod tests {
             cwd: None,
             stop_on_error: true,
             keep_open: true,
-            commands: commands.iter().map(|s| s.to_string()).collect(),
+            commands: commands.iter().map(|s| crate::config::Command::new(*s)).collect(),
         }
     }
 
@@ -691,6 +692,24 @@ Invoke-PullPilotAction
         assert!(s.contains("[1/2] echo one"));
         assert!(s.contains("[2/2] echo two"));
         assert!(!s.contains("[3/2]"));
+    }
+
+    #[test]
+    fn disabled_commands_are_skipped_in_both_generators() {
+        let mut a = action(&["echo one", "cmd /c exit 1", "echo three"]);
+        a.commands[1].enabled = false;
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/2] echo one"));
+        assert!(s.contains("[2/2] echo three"));
+        assert!(!s.contains("exit 1"));
+
+        let mut w = action(&["echo one", "exit 2", "echo three"]);
+        w.wsl = true;
+        w.commands[1].enabled = false;
+        let s = wsl_script(&group(), &w, "Ubuntu");
+        assert!(s.contains("[1/2] echo one"));
+        assert!(s.contains("[2/2] echo three"));
+        assert!(!s.contains("exit 2"));
     }
 
     #[test]

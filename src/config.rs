@@ -71,6 +71,65 @@ impl Default for Settings {
     }
 }
 
+/// One command line of an action. Stored as a plain JSON string when enabled and
+/// as `{"text": "...", "enabled": false}` when disabled; both forms deserialize.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub text: String,
+    pub enabled: bool,
+}
+
+impl Command {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self { text: text.into(), enabled: true }
+    }
+}
+
+impl From<&str> for Command {
+    fn from(s: &str) -> Self {
+        Command::new(s)
+    }
+}
+
+impl From<String> for Command {
+    fn from(s: String) -> Self {
+        Command::new(s)
+    }
+}
+
+impl Serialize for Command {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.enabled {
+            s.serialize_str(&self.text)
+        } else {
+            use serde::ser::SerializeStruct;
+            let mut st = s.serialize_struct("Command", 2)?;
+            st.serialize_field("text", &self.text)?;
+            st.serialize_field("enabled", &self.enabled)?;
+            st.end()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Plain(String),
+            Full {
+                text: String,
+                #[serde(default = "default_true")]
+                enabled: bool,
+            },
+        }
+        Ok(match Repr::deserialize(d)? {
+            Repr::Plain(text) => Command { text, enabled: true },
+            Repr::Full { text, enabled } => Command { text, enabled },
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Action {
     #[serde(default)]
@@ -88,7 +147,7 @@ pub struct Action {
     #[serde(default = "default_true")]
     pub keep_open: bool,
     #[serde(default)]
-    pub commands: Vec<String>,
+    pub commands: Vec<Command>,
 }
 
 impl Action {
@@ -226,7 +285,7 @@ pub fn seed_groups() -> Vec<Group> {
                     cwd: Some("~/example-project".to_string()),
                     stop_on_error: true,
                     keep_open: true,
-                    commands: vec!["git pull --rebase".to_string(), "git log -1 --oneline".to_string()],
+                    commands: vec!["git pull --rebase".into(), "git log -1 --oneline".into()],
                 },
                 Action {
                     id: "a_example_restart".to_string(),
@@ -237,8 +296,8 @@ pub fn seed_groups() -> Vec<Group> {
                     stop_on_error: true,
                     keep_open: true,
                     commands: vec![
-                        "echo 'Replace these example commands with your real restart steps'".to_string(),
-                        "echo 'e.g. ./restart.sh'".to_string(),
+                        "echo 'Replace these example commands with your real restart steps'".into(),
+                        "echo 'e.g. ./restart.sh'".into(),
                     ],
                 },
             ],
@@ -255,8 +314,8 @@ pub fn seed_groups() -> Vec<Group> {
                 stop_on_error: true,
                 keep_open: true,
                 commands: vec![
-                    "ssh deploy@your-server \"cd /srv/app && git pull --rebase\"".to_string(),
-                    "ssh deploy@your-server \"sudo systemctl restart app\"".to_string(),
+                    "ssh deploy@your-server \"cd /srv/app && git pull --rebase\"".into(),
+                    "ssh deploy@your-server \"sudo systemctl restart app\"".into(),
                 ],
             }],
         },
@@ -338,6 +397,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_command_roundtrips_and_plain_strings_load() {
+        let mut c = Config::default();
+        c.groups[0].actions[0].commands.push(Command { text: "skip me".into(), enabled: false });
+        let json = serde_json::to_string_pretty(&c).unwrap();
+        assert!(json.contains("\"git pull --rebase\""));
+        assert!(json.contains("\"enabled\": false"));
+        let back: Config = serde_json::from_str(&json).unwrap();
+        let cmds = &back.groups[0].actions[0].commands;
+        assert!(cmds[0].enabled);
+        assert_eq!(cmds[2].text, "skip me");
+        assert!(!cmds[2].enabled);
+        let v: Command = serde_json::from_str(r#"{"text":"x"}"#).unwrap();
+        assert!(v.enabled);
+        let v: Command = serde_json::from_str(r#""plain""#).unwrap();
+        assert_eq!(v.text, "plain");
+        assert!(v.enabled);
+    }
+
+    #[test]
     fn json_roundtrip_and_defaults() {
         let c = Config::default();
         let json = serde_json::to_string(&c).unwrap();
@@ -378,6 +456,8 @@ mod tests {
             keep_open: false,
             commands: vec!["git pull".into()],
         };
+        let mut a = a;
+        a.commands.push(Command { text: "skipped step".into(), enabled: false });
         let b = a.duplicate();
         assert_ne!(a.id, b.id);
         assert_eq!(b.name, "Pull copy");
@@ -387,6 +467,7 @@ mod tests {
         assert_eq!(b.stop_on_error, a.stop_on_error);
         assert_eq!(b.keep_open, a.keep_open);
         assert_eq!(b.commands, a.commands);
+        assert!(!b.commands[1].enabled);
         assert_eq!(b.duplicate().name, "Pull copy 2");
         assert_eq!(b.duplicate().duplicate().name, "Pull copy 3");
         let blank = Action::new("   ");

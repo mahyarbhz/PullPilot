@@ -72,6 +72,36 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Which actions of each group are visible for a lowercase search query:
+/// `None` hides the group, `Some(indices)` shows the group with those actions.
+/// An empty query shows everything; a group-name match shows all its actions;
+/// otherwise an action matches on its name or any of its command texts.
+fn filter_groups(groups: &[Group], query: &str) -> Vec<Option<Vec<usize>>> {
+    groups
+        .iter()
+        .map(|g| {
+            if query.is_empty() || g.name.to_lowercase().contains(query) {
+                return Some((0..g.actions.len()).collect());
+            }
+            let hits: Vec<usize> = g
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    a.name.to_lowercase().contains(query)
+                        || a.commands.iter().any(|c| c.text.to_lowercase().contains(query))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if hits.is_empty() {
+                None
+            } else {
+                Some(hits)
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, PartialEq)]
 enum Tab {
     Actions,
@@ -101,6 +131,7 @@ enum CmdOp {
     Del,
     Up,
     Down,
+    Dup,
 }
 
 struct PullPilotApp {
@@ -114,6 +145,7 @@ struct PullPilotApp {
     autostart_on: bool,
     confirm: Option<Confirm>,
     position_checked: bool,
+    search: String,
 }
 
 impl PullPilotApp {
@@ -143,6 +175,7 @@ impl PullPilotApp {
             autostart_on,
             confirm: None,
             position_checked: false,
+            search: String::new(),
         }
     }
 
@@ -374,6 +407,29 @@ impl PullPilotApp {
                 }
             });
         });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            // Lay out the Clear button first (right-to-left) so it takes its real
+            // width and the search field fills what is left; otherwise the button
+            // overflows the panel by a few pixels and egui keeps widening the
+            // resizable side panel every frame.
+            if !self.search.is_empty()
+                && ui
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Button::new("Clear").small())
+                            .on_hover_text("Clear the search")
+                            .clicked()
+                    })
+                    .inner
+            {
+                self.search.clear();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(ui.available_width())
+                    .hint_text("Search actions, groups, commands"),
+            );
+        });
         ui.separator();
         if self.config.groups.is_empty() {
             ui.add_space(8.0);
@@ -385,12 +441,26 @@ impl PullPilotApp {
             );
             return;
         }
+        let query = self.search.trim().to_lowercase();
+        let visible = filter_groups(&self.config.groups, &query);
+        let no_matches = !query.is_empty() && visible.iter().all(|v| v.is_none());
         let selected = self.selected.clone();
         let mut mark_dirty = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if no_matches {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!("No actions match \"{}\".", self.search.trim()))
+                            .color(MUTED),
+                    );
+                    return;
+                }
                 for gi in 0..self.config.groups.len() {
+                    let Some(action_indices) = visible[gi].clone() else {
+                        continue;
+                    };
                     let group = &mut self.config.groups[gi];
                     let gid = group.id.clone();
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -432,7 +502,7 @@ impl PullPilotApp {
                                 egui::RichText::new("No actions in this group yet.").small().color(MUTED),
                             );
                         }
-                        for ai in 0..group.actions.len() {
+                        for ai in action_indices {
                             let action = &group.actions[ai];
                             let aid = action.id.clone();
                             let is_sel = selected
@@ -548,7 +618,7 @@ impl PullPilotApp {
         let count = self.config.groups[gi].actions[ai]
             .commands
             .iter()
-            .filter(|c| !c.trim().is_empty())
+            .filter(|c| c.enabled && !c.text.trim().is_empty())
             .count();
         let wsl_on = self.config.groups[gi].actions[ai].wsl;
         let status = self.status.clone();
@@ -765,22 +835,60 @@ impl PullPilotApp {
                 let mut cmd_ops: Vec<(usize, CmdOp)> = Vec::new();
                 for (ci, cmd) in action.commands.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [28.0, 24.0],
-                            egui::Label::new(
-                                egui::RichText::new(format!("{:>2}", ci + 1))
-                                    .monospace()
-                                    .color(MUTED),
-                            ),
-                        );
-                        let width = (ui.available_width() - 180.0).max(160.0);
-                        let te = egui::TextEdit::multiline(cmd)
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut cmd.enabled))
+                            .on_hover_text("Run this command (unchecked = skipped when the action runs)")
+                            .changed()
+                        {
+                            mark_dirty = true;
+                        }
+                        let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
+                            .monospace()
+                            .color(if cmd.enabled {
+                                MUTED
+                            } else {
+                                egui::Color32::from_rgb(88, 99, 112)
+                            });
+                        ui.add_sized([28.0, 24.0], egui::Label::new(num_label))
+                            .context_menu(|ui| {
+                                if ui.button("Duplicate command").clicked() {
+                                    cmd_ops.push((ci, CmdOp::Dup));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete command").clicked() {
+                                    cmd_ops.push((ci, CmdOp::Del));
+                                    ui.close_menu();
+                                }
+                            });
+                        let width = (ui.available_width() - 225.0).max(160.0);
+                        let mut te = egui::TextEdit::multiline(&mut cmd.text)
                             .desired_rows(1)
                             .desired_width(width)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("shell command");
-                        if ui.add(te).changed() {
+                        if !cmd.enabled {
+                            te = te.text_color(MUTED);
+                        }
+                        let te_resp = ui.add(te);
+                        if te_resp.changed() {
                             mark_dirty = true;
+                        }
+                        te_resp.context_menu(|ui| {
+                            if ui.button("Duplicate command").clicked() {
+                                cmd_ops.push((ci, CmdOp::Dup));
+                                ui.close_menu();
+                            }
+                            if ui.button("Delete command").clicked() {
+                                cmd_ops.push((ci, CmdOp::Del));
+                                ui.close_menu();
+                            }
+                        });
+                        if ui
+                            .add(egui::Button::new("⧉").small())
+                            .on_hover_text("Duplicate command")
+                            .clicked()
+                        {
+                            cmd_ops.push((ci, CmdOp::Dup));
                         }
                         if ui
                             .add(egui::Button::new("⏶").small())
@@ -825,11 +933,18 @@ impl PullPilotApp {
                                 mark_dirty = true;
                             }
                         }
+                        CmdOp::Dup => {
+                            if ci < action.commands.len() {
+                                let copy = action.commands[ci].clone();
+                                action.commands.insert(ci + 1, copy);
+                                mark_dirty = true;
+                            }
+                        }
                     }
                 }
                 ui.add_space(2.0);
                 if ui.button("➕ Add command").clicked() {
-                    action.commands.push(String::new());
+                    action.commands.push(config::Command::new(""));
                     mark_dirty = true;
                 }
                 let _ = n;
@@ -1071,6 +1186,7 @@ impl eframe::App for PullPilotApp {
                     .resizable(true)
                     .default_width(320.0)
                     .min_width(250.0)
+                    .max_width(520.0)
                     .show(ctx, |ui| {
                         self.projects_panel(ui, &mut ops);
                     });
@@ -1105,5 +1221,38 @@ impl eframe::App for PullPilotApp {
             }
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_filter_matches_group_action_and_command() {
+        let groups = config::seed_groups();
+        // empty query: everything visible
+        let all = filter_groups(&groups, "");
+        assert_eq!(all, vec![Some(vec![0, 1]), Some(vec![0])]);
+        // action name / command text: "pull" hits Pull in group 1 and the git pull
+        // command of Server Update in group 2
+        let v = filter_groups(&groups, "pull");
+        assert_eq!(v[0], Some(vec![0]));
+        assert_eq!(v[1], Some(vec![0]));
+        // action name only
+        let v = filter_groups(&groups, "server update");
+        assert_eq!(v[0], None);
+        assert_eq!(v[1], Some(vec![0]));
+        // group name: both actions of that group
+        let v = filter_groups(&groups, "example server");
+        assert_eq!(v[0], None);
+        assert_eq!(v[1], Some(vec![0]));
+        // command text only
+        let v = filter_groups(&groups, "git log");
+        assert_eq!(v[0], Some(vec![0]));
+        assert_eq!(v[1], None);
+        // no match anywhere
+        let v = filter_groups(&groups, "zzz-nothing");
+        assert!(v.iter().all(|x| x.is_none()));
     }
 }

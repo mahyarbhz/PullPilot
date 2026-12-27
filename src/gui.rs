@@ -82,6 +82,7 @@ enum Op {
     SelectAction(String, String),
     AddGroup,
     AddAction(String),
+    DuplicateAction(String, String),
     MoveGroup(String, isize),
     MoveAction(String, String, isize),
     DeleteGroup(String),
@@ -240,6 +241,14 @@ impl PullPilotApp {
                     new_sel = Some((gid.clone(), aid));
                 }
                 if let Some(sel) = new_sel {
+                    self.selected = Some(sel);
+                    self.tab = Tab::Actions;
+                    self.status = None;
+                    self.mark_dirty();
+                }
+            }
+            Op::DuplicateAction(gid, aid) => {
+                if let Some(sel) = self.config.duplicate_action(&gid, &aid) {
                     self.selected = Some(sel);
                     self.tab = Tab::Actions;
                     self.status = None;
@@ -438,19 +447,46 @@ impl PullPilotApp {
                             let label = truncate_chars(&label, 30);
                             let display = if action.wsl { format!("{label}  ·  WSL") } else { label };
                             ui.horizontal(|ui| {
-                                if ui.add(egui::SelectableLabel::new(is_sel, display)).clicked() {
+                                let resp = ui.add(egui::SelectableLabel::new(is_sel, display));
+                                let resp = resp.on_hover_text("Right-click to duplicate or run");
+                                if resp.clicked() {
                                     ops.push(Op::SelectAction(gid.clone(), aid.clone()));
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Duplicate").clicked() {
+                                        ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
+                                        ui.close_menu();
+                                    }
+                                    let font_id = egui::TextStyle::Button.resolve(ui.style());
+                                    let mut run_label = egui::text::LayoutJob::default();
+                                    run_label.append(
+                                        "▶",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: font_id.clone(),
+                                            color: OK_GREEN,
+                                            valign: egui::Align::Center,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    run_label.append(
+                                        "  Run action",
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id,
+                                            color: ui.visuals().text_color(),
+                                            valign: egui::Align::Center,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if ui.button(run_label).clicked() {
+                                        ops.push(Op::Run(gid.clone(), aid.clone()));
+                                        ui.close_menu();
+                                    }
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(egui::Button::new("🗑").small())
-                                            .on_hover_text("Delete action")
-                                            .clicked()
-                                        {
-                                            ops.push(Op::DeleteAction(gid.clone(), aid.clone()));
-                                        }
                                         if ui
                                             .add(egui::Button::new("⏷").small())
                                             .on_hover_text("Move down")
@@ -524,9 +560,28 @@ impl PullPilotApp {
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let label = egui::RichText::new("▶  Run action")
-                        .strong()
-                        .color(egui::Color32::WHITE);
+                    let font_id = egui::TextStyle::Button.resolve(ui.style());
+                    let mut label = egui::text::LayoutJob::default();
+                    label.append(
+                        "▶",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_id.clone(),
+                            color: OK_GREEN,
+                            valign: egui::Align::Center,
+                            ..Default::default()
+                        },
+                    );
+                    label.append(
+                        "  Run action",
+                        0.0,
+                        egui::TextFormat {
+                            font_id,
+                            color: egui::Color32::WHITE,
+                            valign: egui::Align::Center,
+                            ..Default::default()
+                        },
+                    );
                     let btn = egui::Button::new(label)
                         .fill(ACCENT)
                         .stroke(egui::Stroke::NONE)
@@ -584,6 +639,21 @@ impl PullPilotApp {
                     {
                         mark_dirty = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("🗑 Delete action").color(ERR_RED),
+                                )
+                                .small()
+                                .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
+                            )
+                            .on_hover_text("Delete this action (asks for confirmation)")
+                            .clicked()
+                        {
+                            ops.push(Op::DeleteAction(gid.clone(), aid.clone()));
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);

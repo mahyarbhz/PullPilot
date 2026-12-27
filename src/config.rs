@@ -104,6 +104,29 @@ impl Action {
             commands: Vec::new(),
         }
     }
+
+    /// A copy of this action with a fresh id and a " copy" suffix on the name.
+    pub fn duplicate(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = util::new_id("a");
+        copy.name = next_copy_name(&self.name);
+        copy
+    }
+}
+
+/// "Pull" -> "Pull copy", "Pull copy" -> "Pull copy 2", "Pull copy 2" -> "Pull copy 3".
+fn next_copy_name(name: &str) -> String {
+    let base = name.trim();
+    let base = if base.is_empty() { "Untitled action" } else { base };
+    if let Some(prefix) = base.strip_suffix(" copy") {
+        return format!("{prefix} copy 2");
+    }
+    if let Some((prefix, n)) = base.rsplit_once(" copy ") {
+        if let Ok(num) = n.parse::<u32>() {
+            return format!("{prefix} copy {}", num + 1);
+        }
+    }
+    format!("{base} copy")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -139,6 +162,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Insert a copy of an action right after the original. Returns the new
+    /// (group id, action id) so the editor can select it.
+    pub fn duplicate_action(&mut self, gid: &str, aid: &str) -> Option<(String, String)> {
+        let g = self.groups.iter_mut().find(|g| g.id == gid)?;
+        let i = g.actions.iter().position(|a| a.id == aid)?;
+        let copy = g.actions[i].duplicate();
+        let new_id = copy.id.clone();
+        g.actions.insert(i + 1, copy);
+        Some((gid.to_string(), new_id))
+    }
+
     /// Repair anything that would break the tray menu or the runner: missing /
     /// duplicate ids, empty names, zero values.
     pub fn normalize(&mut self) {
@@ -330,6 +364,51 @@ mod tests {
         assert_eq!(s, "\"new\"");
         assert_eq!(WtWindowMode::Reuse.flag(), "0");
         assert_eq!(WtWindowMode::New.flag(), "new");
+    }
+
+    #[test]
+    fn duplicate_action_gets_new_id_and_copy_name() {
+        let a = Action {
+            id: "a1".into(),
+            name: "Pull".into(),
+            wsl: true,
+            wsl_distro: Some("Ubuntu".into()),
+            cwd: Some("~/x".into()),
+            stop_on_error: false,
+            keep_open: false,
+            commands: vec!["git pull".into()],
+        };
+        let b = a.duplicate();
+        assert_ne!(a.id, b.id);
+        assert_eq!(b.name, "Pull copy");
+        assert_eq!(b.wsl, a.wsl);
+        assert_eq!(b.wsl_distro, a.wsl_distro);
+        assert_eq!(b.cwd, a.cwd);
+        assert_eq!(b.stop_on_error, a.stop_on_error);
+        assert_eq!(b.keep_open, a.keep_open);
+        assert_eq!(b.commands, a.commands);
+        assert_eq!(b.duplicate().name, "Pull copy 2");
+        assert_eq!(b.duplicate().duplicate().name, "Pull copy 3");
+        let blank = Action::new("   ");
+        assert_eq!(blank.duplicate().name, "Untitled action copy");
+    }
+
+    #[test]
+    fn duplicate_action_inserts_copy_after_original() {
+        let mut c = Config::default();
+        let gid = c.groups[0].id.clone();
+        let aid = c.groups[0].actions[0].id.clone();
+        let sel = c.duplicate_action(&gid, &aid).unwrap();
+        assert_eq!(sel.0, gid);
+        let actions = &c.groups[0].actions;
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0].id, aid);
+        assert_eq!(actions[1].id, sel.1);
+        assert_ne!(sel.1, aid);
+        assert_eq!(actions[1].name, "Pull copy");
+        assert_eq!(actions[1].commands, actions[0].commands);
+        assert_eq!(actions[2].name, "Restart");
+        assert!(c.duplicate_action(&gid, "missing").is_none());
     }
 
     #[test]

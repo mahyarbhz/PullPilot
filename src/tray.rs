@@ -126,6 +126,26 @@ pub fn focus_existing_gui() -> bool {
     false
 }
 
+/// Ask any open editor window owned by this exe to close. The editor sees the
+/// close request in its update loop, flushes a pending save and exits.
+fn close_gui_windows() {
+    unsafe {
+        let mut prev = HWND::default();
+        loop {
+            let Ok(hwnd) = FindWindowExW(HWND::default(), prev, PCWSTR::null(), w!("PullPilot")) else {
+                break;
+            };
+            if hwnd.0.is_null() {
+                break;
+            }
+            if window_is_ours(hwnd) {
+                let _ = PostMessageW(hwnd, WM_CLOSE_MSG, WPARAM(0), LPARAM(0));
+            }
+            prev = hwnd;
+        }
+    }
+}
+
 fn open_gui() {
     if focus_existing_gui() {
         return;
@@ -323,6 +343,7 @@ unsafe fn show_menu(hwnd: HWND) {
             }
         }
         Some(MenuCmd::Quit) => {
+            close_gui_windows();
             let _ = DestroyWindow(hwnd);
         }
         Some(MenuCmd::Run { group_id, action_id }) => run_from_menu(hwnd, group_id, action_id),
@@ -342,6 +363,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE_MSG => {
+            close_gui_windows();
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }

@@ -57,10 +57,10 @@ Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMS
   - **Open PullPilot** (default item, Enter)
   - one submenu per group → click an action to run it immediately
   - **Start with Windows** (checkmark reflects the real registry state)
-  - **Quit PullPilot** (removes the tray icon)
+  - **Quit PullPilot** (closes the editor window if open and removes the tray icon)
 - **Editor → Actions**:
-  - left: groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder/delete and **➕ Add action**
-  - right: action name, **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list with reorder/delete, and **▶ Run action**
+  - left: groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder, right-click menu (**Duplicate**, **Run action**) and **➕ Add action**
+  - right: action name, **🗑 Delete action** (with confirmation), **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list with reorder/delete, and **▶ Run action**
   - changes are saved automatically (`%APPDATA%\PullPilot\config.json`)
 - **Editor → Settings**:
   - **Startup**: Start PullPilot when I sign in (HKCU Run key)
@@ -160,7 +160,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 30 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
+`cargo test` → 32 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified behaviour
 

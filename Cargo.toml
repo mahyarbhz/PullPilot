@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.76"
 description = "PullPilot - tiny Windows tray launcher for local, WSL and SSH deploy actions"
+license = "MIT"
 build = "build.rs"
 
 [[bin]]

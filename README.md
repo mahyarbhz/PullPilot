@@ -183,3 +183,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 - [`CHANGELOG.md`](CHANGELOG.md) — version history ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)).
 - [`AGENTS.md`](AGENTS.md) — build/test commands, conventions and host pitfalls for coding agents.
+
+## License
+
+[MIT](LICENSE) © 2026 Mahyar Behzadi

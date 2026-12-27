@@ -18,6 +18,232 @@ pub fn clean_commands(action: &Action) -> Vec<String> {
         .collect()
 }
 
+/// One executable step of an action: a single shell line, or an SSH login plus
+/// every command after it, which runs remotely inside that SSH session.
+enum Step {
+    Line(String),
+    Remote {
+        /// The original login line (used for the step label).
+        label: String,
+        /// `ssh ... -t [user@]host`, taken verbatim from the user's line up to the host.
+        login: String,
+        commands: Vec<String>,
+    },
+}
+
+impl Step {
+    fn label(&self) -> &str {
+        match self {
+            Step::Line(c) => c,
+            Step::Remote { label, .. } => label,
+        }
+    }
+}
+
+struct Tok {
+    text: String,
+    start: usize,
+    end: usize,
+}
+
+/// Split a shell line into tokens with their byte spans in the source, honoring
+/// quotes and backslash escapes. None on an unterminated quote.
+fn split_spans(s: &str) -> Option<Vec<Tok>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Normal,
+        Single,
+        Double,
+    }
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    let mut st = St::Normal;
+    let mut i = 0;
+    while i < chars.len() {
+        let (idx, c) = chars[i];
+        let clen = c.len_utf8();
+        match st {
+            St::Normal => match c {
+                '\'' => {
+                    start.get_or_insert(idx);
+                    end = idx + clen;
+                    st = St::Single;
+                    i += 1;
+                }
+                '"' => {
+                    start.get_or_insert(idx);
+                    end = idx + clen;
+                    st = St::Double;
+                    i += 1;
+                }
+                '\\' => {
+                    start.get_or_insert(idx);
+                    if i + 1 < chars.len() {
+                        let (nidx, n) = chars[i + 1];
+                        cur.push(n);
+                        end = nidx + n.len_utf8();
+                        i += 2;
+                    } else {
+                        end = idx + clen;
+                        i += 1;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if let Some(st0) = start.take() {
+                        toks.push(Tok { text: std::mem::take(&mut cur), start: st0, end });
+                    }
+                    i += 1;
+                }
+                c => {
+                    start.get_or_insert(idx);
+                    cur.push(c);
+                    end = idx + clen;
+                    i += 1;
+                }
+            },
+            St::Single => {
+                if c == '\'' {
+                    st = St::Normal;
+                } else {
+                    cur.push(c);
+                }
+                end = idx + clen;
+                i += 1;
+            }
+            St::Double => match c {
+                '"' => {
+                    st = St::Normal;
+                    end = idx + clen;
+                    i += 1;
+                }
+                '\\' if i + 1 < chars.len() => {
+                    let (nidx, n) = chars[i + 1];
+                    if matches!(n, '"' | '\\') {
+                        cur.push(n);
+                    } else {
+                        cur.push('\\');
+                        cur.push(n);
+                    }
+                    end = nidx + n.len_utf8();
+                    i += 2;
+                }
+                c => {
+                    cur.push(c);
+                    end = idx + clen;
+                    i += 1;
+                }
+            },
+        }
+    }
+    if st != St::Normal {
+        return None;
+    }
+    if let Some(st0) = start {
+        toks.push(Tok { text: cur, start: st0, end });
+    }
+    Some(toks)
+}
+
+/// OpenSSH ssh options that take an argument (the rest of the token or the next token).
+const SSH_ARG_FLAGS: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+
+struct BareSsh {
+    host_start: usize,
+    prefix_end: usize,
+    tty_flag_present: bool,
+}
+
+/// Detect a line that only opens an interactive SSH session:
+/// `ssh [options] [user@]host`, with no remote command after the host.
+fn bare_ssh_login(cmd: &str) -> Option<BareSsh> {
+    let toks = split_spans(cmd)?;
+    let first = toks.first()?;
+    let bin = first.text.rsplit(['/', '\\']).next().unwrap_or("");
+    if !bin.eq_ignore_ascii_case("ssh") && !bin.eq_ignore_ascii_case("ssh.exe") {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut tty_flag_present = false;
+    while i < toks.len() {
+        let t = &toks[i].text;
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        let mut takes_next = false;
+        let mut iter = t[1..].chars().peekable();
+        while let Some(f) = iter.next() {
+            if f == 't' || f == 'T' {
+                tty_flag_present = true;
+            }
+            if SSH_ARG_FLAGS.contains(f) {
+                // only a bare flag needs the next token as its argument
+                takes_next = iter.peek().is_none();
+                break;
+            }
+        }
+        i += if takes_next { 2 } else { 1 };
+    }
+    let host = toks.get(i)?;
+    if host.text.is_empty() || host.text.starts_with('-') {
+        return None;
+    }
+    if i + 1 != toks.len() {
+        return None; // there is a remote command on the line, so ssh returns on its own
+    }
+    Some(BareSsh { host_start: host.start, prefix_end: host.end, tty_flag_present })
+}
+
+/// Group commands into steps: a bare `ssh host` line with more lines after it
+/// turns into one SSH step running those lines on the remote host.
+fn build_steps(cmds: &[String]) -> Vec<Step> {
+    let mut out = Vec::new();
+    for (i, cmd) in cmds.iter().enumerate() {
+        if i + 1 < cmds.len() {
+            if let Some(b) = bare_ssh_login(cmd) {
+                let login = if b.tty_flag_present {
+                    cmd[..b.prefix_end].to_string()
+                } else {
+                    // -t before the host: ssh stops parsing options at the host
+                    format!("{} -t {}", cmd[..b.host_start].trim_end(), &cmd[b.host_start..b.prefix_end])
+                };
+                out.push(Step::Remote {
+                    label: cmd.clone(),
+                    login,
+                    commands: cmds[i + 1..].to_vec(),
+                });
+                break;
+            }
+        }
+        out.push(Step::Line(cmd.clone()));
+    }
+    out
+}
+
+/// Remote script body: one command per line; `set -e` makes the first failing
+/// line end the session with that exit code when stop-on-error is on.
+fn remote_body(commands: &[String], stop_on_error: bool) -> String {
+    let mut body = String::new();
+    if stop_on_error {
+        body.push_str("set -e\n");
+    }
+    body.push_str(&commands.join("\n"));
+    body
+}
+
+/// Command sent to the remote host: the body runs inside an interactive login
+/// shell of the user's own shell, so the host's rc files load exactly as they do
+/// for a manual ssh (pnpm, nvm, rbenv and friends add their PATH there).
+fn remote_shell_command(body: &str) -> String {
+    format!("\"$SHELL\" -lic {}", bash_sq(body))
+}
+
 pub fn action_label(group_name: &str, action_name: &str) -> String {
     format!("{} / {}", single_line(group_name), single_line(action_name))
 }
@@ -88,7 +314,8 @@ pub fn generate_script(group: &Group, action: &Action, distro: Option<&str>) -> 
 
 pub fn native_script(group: &Group, action: &Action) -> String {
     let cmds = clean_commands(action);
-    let n = cmds.len();
+    let steps = build_steps(&cmds);
+    let n = steps.len();
     let title = format!("=== PullPilot · {} / {} ===", single_line(&group.name), single_line(&action.name));
     let mut s = String::new();
     s.push_str("# PullPilot generated script - do not edit (regenerated on every run)\n");
@@ -113,15 +340,21 @@ pub fn native_script(group: &Group, action: &Action) -> String {
         s.push_str(&format!("    Set-Location -LiteralPath {}\n", ps_sq(cwd)));
     }
 
-    for (i, cmd) in cmds.iter().enumerate() {
+    for (i, step) in steps.iter().enumerate() {
         let prefix = format!("[{}/{}]", i + 1, n);
         s.push_str("\n    Write-Host ''\n");
         s.push_str(&format!(
             "    Write-Host {} -ForegroundColor Cyan\n",
-            ps_sq(&step_label(i + 1, n, cmd))
+            ps_sq(&step_label(i + 1, n, step.label()))
         ));
         s.push_str("    $global:LASTEXITCODE = 0\n");
-        s.push_str(&format!("    {cmd}\n"));
+        match step {
+            Step::Line(cmd) => s.push_str(&format!("    {cmd}\n")),
+            Step::Remote { login, commands, .. } => {
+                let body = remote_body(commands, action.stop_on_error);
+                s.push_str(&format!("    {login} {}\n", ps_sq(&remote_shell_command(&body))));
+            }
+        }
         s.push_str("    $__pp_step_rc = $LASTEXITCODE\n");
         s.push_str("    if ($null -eq $__pp_step_rc) { $__pp_step_rc = 0 }\n");
         s.push_str("    if ($__pp_step_rc -ne 0) {\n");
@@ -155,7 +388,8 @@ pub fn native_script(group: &Group, action: &Action) -> String {
 
 pub fn wsl_script(group: &Group, action: &Action, distro: &str) -> String {
     let cmds = clean_commands(action);
-    let n = cmds.len();
+    let steps = build_steps(&cmds);
+    let n = steps.len();
     let title = format!("=== PullPilot · {} / {} ===", single_line(&group.name), single_line(&action.name));
     let mut s = String::new();
     s.push_str("#!/usr/bin/env bash\n");
@@ -176,14 +410,20 @@ pub fn wsl_script(group: &Group, action: &Action, distro: &str) -> String {
         ));
     }
 
-    for (i, cmd) in cmds.iter().enumerate() {
+    for (i, step) in steps.iter().enumerate() {
         let prefix = format!("[{}/{}]", i + 1, n);
         s.push_str("\n    echo \"\"\n");
         s.push_str(&format!(
             "    printf '\\033[1;36m%s\\033[0m\\n' {}\n",
-            bash_sq(&step_label(i + 1, n, cmd))
+            bash_sq(&step_label(i + 1, n, step.label()))
         ));
-        s.push_str(&format!("    {cmd}\n"));
+        match step {
+            Step::Line(cmd) => s.push_str(&format!("    {cmd}\n")),
+            Step::Remote { login, commands, .. } => {
+                let body = remote_body(commands, action.stop_on_error);
+                s.push_str(&format!("    {login} {}\n", bash_sq(&remote_shell_command(&body))));
+            }
+        }
         s.push_str("    __pp_step_rc=$?\n");
         s.push_str("    if [ $__pp_step_rc -ne 0 ]; then\n");
         s.push_str(&format!(
@@ -665,5 +905,151 @@ Invoke-PullPilotAction
         let settings = Settings::default();
         let a = action(&["   ", ""]);
         assert!(prepare(&settings, &group(), &a).is_err());
+    }
+
+    #[test]
+    fn wsl_script_runs_commands_after_bare_ssh_on_the_remote() {
+        let mut a = action(&["ssh papatty", "cd ~/papatty-api", "bin/server update"]);
+        a.wsl = true;
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        // one step: the login line, with the rest of the lines sent to ssh as the remote script
+        assert!(s.contains("[1/1] ssh papatty"), "{s}");
+        assert!(
+            s.contains(
+                "    ssh -t papatty '\"$SHELL\" -lic '\\''set -e\ncd ~/papatty-api\nbin/server update'\\'''\n"
+            ),
+            "{s}"
+        );
+        // the remote script runs in an interactive login shell so the host's rc files (PATH) load
+        assert_eq!(
+            remote_shell_command("set -e\nuptime"),
+            "\"$SHELL\" -lic 'set -e\nuptime'"
+        );
+        // the following lines never run locally
+        assert!(!s.contains("\n    cd ~/papatty-api\n"), "{s}");
+        assert!(!s.contains("\n    bin/server update\n"), "{s}");
+        assert_eq!(s.matches("__pp_step_rc=$?").count(), 1);
+    }
+
+    #[test]
+    fn bare_ssh_keeps_options_and_quotes_the_remote_script() {
+        let mut a = action(&[
+            "ssh -p 2222 -o 'UserKnownHostsFile=/dev/null' deploy@host",
+            "echo 'x'",
+            "uptime",
+        ]);
+        a.wsl = true;
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert_eq!(remote_shell_command("echo 'x'"), "\"$SHELL\" -lic 'echo '\\''x'\\'''");
+        assert!(
+            s.contains(&format!(
+                "    ssh -p 2222 -o 'UserKnownHostsFile=/dev/null' -t deploy@host {}\n",
+                bash_sq(&remote_shell_command("set -e\necho 'x'\nuptime"))
+            )),
+            "{s}"
+        );
+
+        // an explicit -t/-T is kept as-is, never duplicated
+        a.commands = vec!["ssh -t deploy@host".into(), "uptime".into()];
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert!(
+            s.contains("    ssh -t deploy@host '\"$SHELL\" -lic '\\''set -e\nuptime'\\'''\n"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn ssh_line_with_remote_command_or_last_is_left_alone() {
+        // a remote command on the ssh line returns on its own, so the next line stays local
+        let mut a = action(&["ssh deploy@host \"cd /srv && git pull\"", "echo local"]);
+        a.wsl = true;
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert!(s.contains("[1/2] ssh deploy@host \"cd /srv && git pull\""), "{s}");
+        assert!(s.contains("[2/2] echo local"), "{s}");
+        assert!(s.contains("    ssh deploy@host \"cd /srv && git pull\"\n"), "{s}");
+        assert!(s.contains("    echo local\n"), "{s}");
+        assert!(!s.contains("-t "), "{s}");
+
+        // a bare ssh as the last line stays an interactive session
+        a.commands = vec!["echo before".into(), "ssh deploy@host".into()];
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert_eq!(s.matches("ssh deploy@host").count(), 2); // label + command, no -t
+        assert!(s.contains("    ssh deploy@host\n"), "{s}");
+    }
+
+    #[test]
+    fn stop_on_error_off_drops_set_e_in_remote_script() {
+        let mut a = action(&["ssh papatty", "false", "echo done"]);
+        a.wsl = true;
+        a.stop_on_error = false;
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert!(
+            s.contains("    ssh -t papatty '\"$SHELL\" -lic '\\''false\necho done'\\'''\n"),
+            "{s}"
+        );
+        assert!(!s.contains("set -e"), "{s}");
+    }
+
+    #[test]
+    fn native_script_groups_bare_ssh_too() {
+        let a = action(&["ssh deploy@host", "cd /srv/app", "git pull"]);
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/1] ssh deploy@host"), "{s}");
+        assert!(
+            s.contains("    ssh -t deploy@host '\"$SHELL\" -lic ''set -e\ncd /srv/app\ngit pull'''\n"),
+            "{s}"
+        );
+        assert_eq!(s.matches("$__pp_step_rc = $LASTEXITCODE").count(), 1);
+    }
+
+    #[test]
+    fn wsl_script_sends_remote_lines_through_ssh_and_propagates_its_exit_code() {
+        if !have("bash", "-c") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-ssh-script-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("run.sh");
+
+        let mut a = action(&["ssh papatty", "cd ~/papatty-api", "bin/server update"]);
+        a.wsl = true;
+        a.keep_open = false;
+        std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
+        // fake ssh: prints argv, fails with 7 when the remote script mentions "fail".
+        // Written to a driver script so no quoting is lost on the way to bash.
+        let driver = base.join("driver.sh");
+        std::fs::write(
+            &driver,
+            concat!(
+                "ssh() { printf 'ARGS:'; for x in \"$@\"; do printf '<%s>' \"$x\"; done; printf '\\n'; ",
+                "case \"$*\" in *fail*) return 7 ;; esac; return 0; }\n",
+                ". ./run.sh\n"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("bash").arg("driver.sh").current_dir(&base).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            stdout.contains(
+                "ARGS:<-t><papatty><\"$SHELL\" -lic 'set -e\ncd ~/papatty-api\nbin/server update'>"
+            ),
+            "{stdout}"
+        );
+        assert!(stdout.contains("[1/1] ssh papatty"), "{stdout}");
+        assert!(stdout.contains("Action finished successfully"), "{stdout}");
+
+        // a failing remote command stops the action with ssh's exit code
+        a.commands = vec!["ssh papatty".into(), "cd ~/papatty-api".into(), "fail-here".into(), "echo NEVER".into()];
+        std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
+        let out = std::process::Command::new("bash").arg("driver.sh").current_dir(&base).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(7), "{stdout}");
+        assert!(stdout.contains("failed with exit code 7"), "{stdout}");
+        assert!(stdout.contains("Action stopped (exit code 7)"), "{stdout}");
+        // "echo NEVER" is part of the remote script, not a locally run step
+        assert!(!stdout.contains("[2/"), "{stdout}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

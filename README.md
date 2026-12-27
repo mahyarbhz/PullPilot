@@ -5,7 +5,7 @@ A tiny Windows tray app that runs your pull / restart / server-update routines i
 - Lives in the system tray (Windows 11 keeps new icons in the hidden-icons chevron; drag it to the taskbar if you prefer it visible) and starts with Windows.
 - Right-click the tray icon to **open the editor**, **run an action directly** (one submenu per group), toggle **Start with Windows**, or **Quit**.
 - **Groups (projects) → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
-- Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal.
+- Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal. A bare `ssh host` line with more commands below it runs those commands on the remote host in one session.
 - Shipped example actions: Papatty → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
 
 ## Memory footprint
@@ -82,6 +82,7 @@ Notes:
 
 - Command text is never placed on `wt.exe`'s own command line — it always goes through a script file, so Windows Terminal's `;` command delimiter cannot be triggered by your commands.
 - Native actions are PowerShell syntax (Windows PowerShell 5.1 is on every Windows). WSL actions are bash syntax. Remote commands are just commands, e.g. `ssh deploy@host "cd /srv/app && git pull --rebase"`; interactive password/passphrase prompts work because the tab is a real terminal.
+- **SSH blocks:** a bare `ssh [options] user@host` line (no remote command on it) with more command lines after it is turned into one ssh step — `ssh -t user@host '"$SHELL" -lic 'set -e` + the following lines — so those lines run on the remote host instead of blocking in an interactive shell or running locally after you exit it. The remote script runs in an interactive login shell of the account's own shell, exactly like a manual `ssh` login, so rc-file PATH entries (pnpm, nvm, rbenv, …) are available. `-t` is added unless the line already has `-t`/`-T`; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code stops the action. A bare `ssh host` as the last line stays an ordinary interactive session.
 - If a run fails and "Keep tab open" is off, Windows Terminal keeps the tab visible with the non-zero exit code (its default "close on graceful exit" behaviour).
 
 ## Configuration
@@ -159,7 +160,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 24 tests. Besides unit tests for config, script generation/quoting, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct. (The bash test skips itself if no `bash` is on PATH.)
+`cargo test` → 30 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified on this machine
 

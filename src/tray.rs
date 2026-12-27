@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW,
     GetSystemMetrics, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenu,
     TranslateMessage, HICON, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
@@ -71,15 +71,56 @@ fn refresh_config(st: &mut TrayState) {
     }
 }
 
+/// True when the window belongs to a PullPilot process (another editor or app can
+/// easily have "PullPilot" in its title, e.g. a repo folder open in Zed).
+fn window_is_ours(hwnd: HWND) -> bool {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let found = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+        let ours = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default();
+        !ours.is_empty() && found == ours
+    }
+}
+
 /// Bring the already open GUI window to the front; true when one was found.
 pub fn focus_existing_gui() -> bool {
     unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("PullPilot")) {
-            if !hwnd.0.is_null() {
+        let mut prev = HWND::default();
+        loop {
+            let Ok(hwnd) = FindWindowExW(HWND::default(), prev, PCWSTR::null(), w!("PullPilot")) else {
+                break;
+            };
+            if hwnd.0.is_null() {
+                break;
+            }
+            if window_is_ours(hwnd) {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 return true;
             }
+            prev = hwnd;
         }
     }
     false

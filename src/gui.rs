@@ -679,7 +679,7 @@ impl PullPilotApp {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Commands").strong().size(15.0));
                     ui.label(
-                        egui::RichText::new("run top to bottom; each line is sent to the shell as-is")
+                        egui::RichText::new("run top to bottom; a bare ssh host line runs the lines below it on that host")
                             .small()
                             .color(MUTED),
                     );

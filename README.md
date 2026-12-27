@@ -178,3 +178,8 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 - Local actions run Windows PowerShell 5.1, not PowerShell 7, so every Windows machine can run them.
 - WSL scripts are started from a Windows path mapped to `/mnt/<drive>/...`. With modern WSL the path is passed as a single argument, but a Windows user name containing spaces has not been tested.
 - The Win32 tray code uses raw `windows` crate bindings; the GUI is egui 0.29 (glow). Both are pinned in `Cargo.toml`.
+
+## Related documents
+
+- [`CHANGELOG.md`](CHANGELOG.md) — version history ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)).
+- [`AGENTS.md`](AGENTS.md) — build/test commands, conventions and host pitfalls for coding agents.

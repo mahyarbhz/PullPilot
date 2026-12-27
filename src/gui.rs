@@ -640,7 +640,7 @@ impl PullPilotApp {
                     ui.label(egui::RichText::new("Working directory").color(MUTED));
                     let mut cwd = action.cwd.clone().unwrap_or_default();
                     let hint = if action.wsl {
-                        "optional, e.g. ~/papatty"
+                        "optional, e.g. ~/projects/my-app"
                     } else {
                         "optional, e.g. C:\\repos\\my-app"
                     };

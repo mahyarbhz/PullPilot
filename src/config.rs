@@ -181,30 +181,30 @@ impl Config {
 pub fn seed_groups() -> Vec<Group> {
     vec![
         Group {
-            id: "g_papatty".to_string(),
-            name: "Papatty".to_string(),
+            id: "g_example".to_string(),
+            name: "Example project".to_string(),
             actions: vec![
                 Action {
-                    id: "a_papatty_pull".to_string(),
+                    id: "a_example_pull".to_string(),
                     name: "Pull".to_string(),
                     wsl: true,
                     wsl_distro: None,
-                    cwd: Some("~/papatty".to_string()),
+                    cwd: Some("~/example-project".to_string()),
                     stop_on_error: true,
                     keep_open: true,
                     commands: vec!["git pull --rebase".to_string(), "git log -1 --oneline".to_string()],
                 },
                 Action {
-                    id: "a_papatty_restart".to_string(),
+                    id: "a_example_restart".to_string(),
                     name: "Restart".to_string(),
                     wsl: true,
                     wsl_distro: None,
-                    cwd: Some("~/papatty".to_string()),
+                    cwd: Some("~/example-project".to_string()),
                     stop_on_error: true,
                     keep_open: true,
                     commands: vec![
                         "echo 'Replace these example commands with your real restart steps'".to_string(),
-                        "echo 'e.g. source ~/.nvm/nvm.sh && nvm use 24 && pnpm dev'".to_string(),
+                        "echo 'e.g. ./restart.sh'".to_string(),
                     ],
                 },
             ],
@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(c.groups.len(), 2);
         assert_eq!(c.settings.wt_window_mode, WtWindowMode::New);
         assert_eq!(c.settings.default_wsl_distro, "Ubuntu");
-        assert!(c.groups.iter().any(|g| g.name == "Papatty"));
+        assert!(c.groups.iter().any(|g| g.name == "Example project"));
         let names: Vec<&str> = c.groups[0].actions.iter().map(|a| a.name.as_str()).collect();
         assert!(names.contains(&"Pull"));
         assert!(names.contains(&"Restart"));

@@ -1,6 +1,6 @@
-# crates.io (index.crates.io / static.crates.io) times out on this machine, so the
-# rsproxy.cn mirror is used for this project. Delete this file if direct crates.io
-# access works for you.
+# crates.io (index.crates.io / static.crates.io) can be unreachable on some
+# networks, so the rsproxy.cn mirror is used for this project. Delete this file if
+# direct crates.io access works for you.
 [source.crates-io]
 replace-with = "rsproxy-sparse"
 

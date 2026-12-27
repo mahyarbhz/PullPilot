@@ -642,7 +642,7 @@ mod tests {
     }
 
     fn group() -> Group {
-        Group { id: "g1".into(), name: "Papatty".into(), actions: vec![] }
+        Group { id: "g1".into(), name: "Example".into(), actions: vec![] }
     }
 
     #[test]
@@ -697,10 +697,10 @@ Invoke-PullPilotAction
     fn wsl_script_cd_and_steps() {
         let mut a = action(&["git pull --rebase", "echo done"]);
         a.wsl = true;
-        a.cwd = Some("~/papatty".into());
+        a.cwd = Some("~/example-project".into());
         let s = wsl_script(&group(), &a, "Ubuntu");
         assert!(s.starts_with("#!/usr/bin/env bash\n"));
-        assert!(s.contains("cd -- \"$HOME\"/'papatty' ||"));
+        assert!(s.contains("cd -- \"$HOME\"/'example-project' ||"));
         assert!(s.contains("__pp_stop_on_error=1"));
         assert!(s.contains("__pp_keep_open=1"));
         let p1 = s.find("    git pull --rebase\n").unwrap();
@@ -909,14 +909,14 @@ Invoke-PullPilotAction
 
     #[test]
     fn wsl_script_runs_commands_after_bare_ssh_on_the_remote() {
-        let mut a = action(&["ssh papatty", "cd ~/papatty-api", "bin/server update"]);
+        let mut a = action(&["ssh example-host", "cd ~/example-project", "bin/server update"]);
         a.wsl = true;
         let s = wsl_script(&group(), &a, "Ubuntu");
         // one step: the login line, with the rest of the lines sent to ssh as the remote script
-        assert!(s.contains("[1/1] ssh papatty"), "{s}");
+        assert!(s.contains("[1/1] ssh example-host"), "{s}");
         assert!(
             s.contains(
-                "    ssh -t papatty '\"$SHELL\" -lic '\\''set -e\ncd ~/papatty-api\nbin/server update'\\'''\n"
+                "    ssh -t example-host '\"$SHELL\" -lic '\\''set -e\ncd ~/example-project\nbin/server update'\\'''\n"
             ),
             "{s}"
         );
@@ -926,7 +926,7 @@ Invoke-PullPilotAction
             "\"$SHELL\" -lic 'set -e\nuptime'"
         );
         // the following lines never run locally
-        assert!(!s.contains("\n    cd ~/papatty-api\n"), "{s}");
+        assert!(!s.contains("\n    cd ~/example-project\n"), "{s}");
         assert!(!s.contains("\n    bin/server update\n"), "{s}");
         assert_eq!(s.matches("__pp_step_rc=$?").count(), 1);
     }
@@ -979,12 +979,12 @@ Invoke-PullPilotAction
 
     #[test]
     fn stop_on_error_off_drops_set_e_in_remote_script() {
-        let mut a = action(&["ssh papatty", "false", "echo done"]);
+        let mut a = action(&["ssh example-host", "false", "echo done"]);
         a.wsl = true;
         a.stop_on_error = false;
         let s = wsl_script(&group(), &a, "Ubuntu");
         assert!(
-            s.contains("    ssh -t papatty '\"$SHELL\" -lic '\\''false\necho done'\\'''\n"),
+            s.contains("    ssh -t example-host '\"$SHELL\" -lic '\\''false\necho done'\\'''\n"),
             "{s}"
         );
         assert!(!s.contains("set -e"), "{s}");
@@ -1011,7 +1011,7 @@ Invoke-PullPilotAction
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join("run.sh");
 
-        let mut a = action(&["ssh papatty", "cd ~/papatty-api", "bin/server update"]);
+        let mut a = action(&["ssh example-host", "cd ~/example-project", "bin/server update"]);
         a.wsl = true;
         a.keep_open = false;
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
@@ -1032,15 +1032,15 @@ Invoke-PullPilotAction
         assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         assert!(
             stdout.contains(
-                "ARGS:<-t><papatty><\"$SHELL\" -lic 'set -e\ncd ~/papatty-api\nbin/server update'>"
+                "ARGS:<-t><example-host><\"$SHELL\" -lic 'set -e\ncd ~/example-project\nbin/server update'>"
             ),
             "{stdout}"
         );
-        assert!(stdout.contains("[1/1] ssh papatty"), "{stdout}");
+        assert!(stdout.contains("[1/1] ssh example-host"), "{stdout}");
         assert!(stdout.contains("Action finished successfully"), "{stdout}");
 
         // a failing remote command stops the action with ssh's exit code
-        a.commands = vec!["ssh papatty".into(), "cd ~/papatty-api".into(), "fail-here".into(), "echo NEVER".into()];
+        a.commands = vec!["ssh example-host".into(), "cd ~/example-project".into(), "fail-here".into(), "echo NEVER".into()];
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
         let out = std::process::Command::new("bash").arg("driver.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();

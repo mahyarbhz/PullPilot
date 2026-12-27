@@ -6,11 +6,11 @@ A tiny Windows tray app that runs your pull / restart / server-update routines i
 - Right-click the tray icon to **open the editor**, **run an action directly** (one submenu per group), toggle **Start with Windows**, or **Quit**.
 - **Groups (projects) → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
 - Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal. A bare `ssh host` line with more commands below it runs those commands on the remote host in one session.
-- Shipped example actions: Papatty → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
+- Shipped example actions: Example project → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
 
 ## Memory footprint
 
-Measured on this machine (Windows 11, release build):
+Measured on Windows 11 x64 (release build):
 
 | Process | What | Memory |
 |---|---|---|
@@ -25,10 +25,10 @@ Binary: 4.1 MB exe, 3.9 MB installer. No runtime dependencies (no .NET, no WebVi
 - Windows 10/11 x64
 - Windows Terminal (`wt.exe`) recommended — without it actions fall back to a plain console window
 - WSL only if you use WSL actions
-- To build: Rust stable (this machine uses the default `x86_64-pc-windows-gnu` toolchain). `build.rs` calls `windres` (MSYS2) to embed the icon, version info and DPI-aware manifest; if `windres` is missing the build still succeeds, only the exe icon is skipped.
-- For the installer: Inno Setup (`scoop install inno-setup`, already installed here)
+- To build: Rust stable (built with the default `x86_64-pc-windows-gnu` toolchain). `build.rs` calls `windres` (MSYS2) to embed the icon, version info and DPI-aware manifest; if `windres` is missing the build still succeeds, only the exe icon is skipped.
+- For the installer: Inno Setup (`scoop install inno-setup`)
 
-> `.cargo/config.toml` points Cargo at the `rsproxy.cn` mirror because `index.crates.io` / `static.crates.io` time out on this machine. Delete that file if direct crates.io access works for you.
+> `.cargo/config.toml` points Cargo at the `rsproxy.cn` mirror because `index.crates.io` / `static.crates.io` can be unreachable on some networks. Delete that file if direct crates.io access works for you.
 
 ## Build and install
 
@@ -100,14 +100,14 @@ Notes:
   },
   "groups": [
     {
-      "id": "g_papatty",
-      "name": "Papatty",
+      "id": "g_example",
+      "name": "Example project",
       "actions": [
         {
-          "id": "a_papatty_pull",
+          "id": "a_example_pull",
           "name": "Pull",
           "wsl": true,
-          "cwd": "~/papatty",
+          "cwd": "~/example-project",
           "stop_on_error": true,
           "keep_open": true,
           "commands": ["git pull --rebase", "git log -1 --oneline"]
@@ -162,7 +162,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 `cargo test` → 30 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
 
-## Verified on this machine
+## Verified behaviour
 
 - Tray icon appears in the hidden-icons overflow; left-click opens the editor; right-click menu shows Open / group submenu / Start with Windows / Quit.
 - **Open PullPilot** from the context menu opens the GUI; clicking an action in the group submenu runs it in Windows Terminal (verified by marker files); **Quit** exits the process and removes the icon.

@@ -15,7 +15,7 @@ fn main() {
     let obj = out.join("pullpilot-res.o");
 
     // On the GNU toolchain the resource compiler is windres. On MSVC it would be rc.exe,
-    // which is not installed on this machine (no Windows SDK bin directory).
+    // which may not be installed (no Windows SDK bin directory).
     let candidates = ["windres", r"C:\msys64\ucrt64\bin\windres.exe", r"C:\msys64\mingw64\bin\windres.exe"];
     for rc in candidates {
         let status = Command::new(rc)

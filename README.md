@@ -1,0 +1,179 @@
+# PullPilot
+
+A tiny Windows tray app that runs your pull / restart / server-update routines in Windows Terminal.
+
+- Lives in the system tray (Windows 11 keeps new icons in the hidden-icons chevron; drag it to the taskbar if you prefer it visible) and starts with Windows.
+- Right-click the tray icon to **open the editor**, **run an action directly** (one submenu per group), toggle **Start with Windows**, or **Quit**.
+- **Groups (projects) → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
+- Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal.
+- Shipped example actions: Papatty → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
+
+## Memory footprint
+
+Measured on this machine (Windows 11, release build):
+
+| Process | What | Memory |
+|---|---|---|
+| Tray daemon (always running) | hidden Win32 window + `Shell_NotifyIconW`, no GUI toolkit initialised | **~2.0 MB private**; working set 0.3–4.6 MB (trimmed with `SetProcessWorkingSetSize` at startup); 4 threads, ~150 handles, 0 % CPU (blocked in `GetMessage`) |
+| GUI (`pullpilot.exe --gui`, only while the window is open) | egui/glow window | ~60–90 MB; the process exits when you close the window, so the daemon is back to its baseline |
+| Running an action | just writes a script and spawns `wt.exe`, then forgets it | ~0 |
+
+Binary: 4.1 MB exe, 3.9 MB installer. No runtime dependencies (no .NET, no WebView2, no Node, no Python).
+
+## Requirements
+
+- Windows 10/11 x64
+- Windows Terminal (`wt.exe`) recommended — without it actions fall back to a plain console window
+- WSL only if you use WSL actions
+- To build: Rust stable (this machine uses the default `x86_64-pc-windows-gnu` toolchain). `build.rs` calls `windres` (MSYS2) to embed the icon, version info and DPI-aware manifest; if `windres` is missing the build still succeeds, only the exe icon is skipped.
+- For the installer: Inno Setup (`scoop install inno-setup`, already installed here)
+
+> `.cargo/config.toml` points Cargo at the `rsproxy.cn` mirror because `index.crates.io` / `static.crates.io` time out on this machine. Delete that file if direct crates.io access works for you.
+
+## Build and install
+
+```powershell
+# portable exe -> target\release\pullpilot.exe (just run it)
+cargo build --release
+
+# release + installer -> dist\PullPilot-Setup-0.1.0.exe
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+The installer is per-user (no admin prompt):
+
+- installs to `%LOCALAPPDATA%\Programs\PullPilot`
+- Start Menu shortcut **PullPilot** (opens the editor) and an uninstaller
+- optional task **Start PullPilot automatically when I sign in** (default on) → `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PullPilot`
+- uninstall removes the files, shortcuts and the Run entry; `%APPDATA%\PullPilot\config.json` is kept
+
+Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=autostart` (omit `/TASKS=autostart` to skip the startup entry).
+
+## Using PullPilot
+
+- Launch `pullpilot.exe` (no arguments): single instance, stays in the tray. A second launch exits silently.
+- **Left-click** the tray icon → open the editor. If it is already open it is brought to the front.
+- **Right-click** → menu:
+  - **Open PullPilot** (default item, Enter)
+  - one submenu per group → click an action to run it immediately
+  - **Start with Windows** (checkmark reflects the real registry state)
+  - **Quit PullPilot** (removes the tray icon)
+- **Editor → Actions**:
+  - left: groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder/delete and **➕ Add action**
+  - right: action name, **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list with reorder/delete, and **▶ Run action**
+  - changes are saved automatically (`%APPDATA%\PullPilot\config.json`)
+- **Editor → Settings**:
+  - **Startup**: Start PullPilot when I sign in (HKCU Run key)
+  - **Windows Terminal**: open a new window per action (`wt -w new`, default) or reuse the last used window as a new tab (`wt -w 0`)
+  - **WSL**: default distro (picked from `wsl.exe -l -q`), WSL template, run-script retention
+  - **Files**: config and data folder paths with "Open folder" buttons
+
+### How an action runs
+
+1. The action's non-empty commands are written to a script in `%LOCALAPPDATA%\PullPilot\runs\` — `run-*.ps1` (local) or `run-*.sh` (WSL). Old scripts are pruned after N days (default 7).
+2. Windows Terminal is opened with a tab titled `PullPilot · Group / Action`:
+   - local: `wt -w new new-tab --title … powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File run-….ps1`
+   - WSL: `wt -w new new-tab --title … wsl.exe -d Ubuntu -- bash -l /mnt/c/.../run-….sh`
+   - the WSL argv comes from the template in Settings (`{distro}` and `{script}` placeholders; default `wsl.exe -d {distro} -- bash -l {script}`)
+3. The script echoes `[i/n] command`, runs it, checks the exit code, and on failure either stops (stop-on-error on) or continues. At the end it prints the result and, if "Keep tab open" is on, waits for Enter (PowerShell) or drops into `bash -i` (WSL).
+4. The daemon does not wait for the terminal and keeps no state; every run is independent.
+
+Notes:
+
+- Command text is never placed on `wt.exe`'s own command line — it always goes through a script file, so Windows Terminal's `;` command delimiter cannot be triggered by your commands.
+- Native actions are PowerShell syntax (Windows PowerShell 5.1 is on every Windows). WSL actions are bash syntax. Remote commands are just commands, e.g. `ssh deploy@host "cd /srv/app && git pull --rebase"`; interactive password/passphrase prompts work because the tab is a real terminal.
+- If a run fails and "Keep tab open" is off, Windows Terminal keeps the tab visible with the non-zero exit code (its default "close on graceful exit" behaviour).
+
+## Configuration
+
+`%APPDATA%\PullPilot\config.json` (pretty-printed; the editor writes it atomically). First run seeds:
+
+```json
+{
+  "version": 1,
+  "settings": {
+    "wt_window_mode": "new",
+    "default_wsl_distro": "Ubuntu",
+    "wsl_template": "wsl.exe -d {distro} -- bash -l {script}",
+    "keep_run_scripts_days": 7
+  },
+  "groups": [
+    {
+      "id": "g_papatty",
+      "name": "Papatty",
+      "actions": [
+        {
+          "id": "a_papatty_pull",
+          "name": "Pull",
+          "wsl": true,
+          "cwd": "~/papatty",
+          "stop_on_error": true,
+          "keep_open": true,
+          "commands": ["git pull --rebase", "git log -1 --oneline"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `wt_window_mode`: `"new"` (`wt -w new`) or `"reuse"` (`wt -w 0`).
+- `wsl_distro` per action: `null` = use `default_wsl_distro`.
+- `cwd`: optional; `~` / `~/x` expand to `$HOME` for WSL actions; PowerShell paths for local actions.
+- Missing fields fall back to defaults. A corrupt `config.json` is moved to `config.invalid-<timestamp>.json` and a fresh example config is seeded (never silently overwritten).
+- Set `PULLPILOT_HOME=<dir>` to keep config (`<dir>\config`) and data (`<dir>\data`) somewhere else — used by the tests.
+
+## Command line (scripting / debugging)
+
+The exe is a GUI-subsystem binary, so text output only appears when stdout is redirected/piped (bash, or PowerShell `| Out-Host`).
+
+```
+pullpilot                          start the tray daemon
+pullpilot --gui                    open the editor window
+pullpilot --list                   list groups/actions with ids
+pullpilot --print-script ID        print generated script + launch command line (no launch)
+pullpilot --run-action ID          run an action through Windows Terminal
+pullpilot --autostart [on|off]     show or change the Run-key autostart entry
+pullpilot --version | --help
+```
+
+## Project layout
+
+```
+Cargo.toml, build.rs               build + windres resource embedding (icon, version, manifest)
+.cargo/config.toml                 crates.io mirror override (see note above)
+src/main.rs                        argument dispatch (tray | --gui | CLI helpers)
+src/tray.rs                        Win32 tray icon (Shell_NotifyIconW v4), popup menu, message loop
+src/config.rs                      config schema, seed, atomic save, normalization
+src/runner.rs                      PowerShell / bash script generation, prepare(), run_action()
+src/wsl.rs                         distro listing, template shell-splitting, /mnt path mapping
+src/autostart.rs                   HKCU\...\Run get/set/remove
+src/gui.rs                         egui editor (runs as a separate process)
+src/util.rs                        timestamps, title sanitizing, ICO parsing, logging
+assets/pullpilot.ico               generated by scripts/make_icon.py
+assets/app.rc, pullpilot.manifest  icon + version resource, PerMonitorV2 DPI manifest
+installer/pullpilot.iss            Inno Setup script (per-user, optional autostart task)
+scripts/make_icon.py               regenerates the multi-size ICO (stdlib only)
+scripts/package.ps1                cargo build --release + ISCC -> dist\
+```
+
+## Tests
+
+`cargo test` → 24 tests. Besides unit tests for config, script generation/quoting, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct. (The bash test skips itself if no `bash` is on PATH.)
+
+## Verified on this machine
+
+- Tray icon appears in the hidden-icons overflow; left-click opens the editor; right-click menu shows Open / group submenu / Start with Windows / Quit.
+- **Open PullPilot** from the context menu opens the GUI; clicking an action in the group submenu runs it in Windows Terminal (verified by marker files); **Quit** exits the process and removes the icon.
+- WSL action: `--run-action` and GUI run both executed bash commands inside Ubuntu via `wt -w new … wsl.exe -d Ubuntu -- bash -l /mnt/c/.../run-*.sh`.
+- Stop-on-error and exit codes verified in real PowerShell 5.1 and bash runs, and from the tray/GUI.
+- GUI: group creation, action selection, editing pages, Settings page, **Run action** button, autostart checkbox writing/removing the Run key; window fits the screen (work-area clamp) and is DPI-aware.
+- Installer: silent install with and without the autostart task, installed copy seeds `%APPDATA%\PullPilot\config.json`, uninstall removes files, shortcuts, Run entry and uninstall entry.
+- Not verified: actual sign-in autostart launch (needs a logoff/reboot), and the `-w 0` reuse mode end-to-end (unit-tested argv only).
+
+## Notes and limitations
+
+- No secrets are stored. Config and generated scripts live in your user profile; SSH keys/passphrases are handled by the terminal.
+- Local actions run Windows PowerShell 5.1, not PowerShell 7, so every Windows machine can run them.
+- WSL scripts are started from a Windows path mapped to `/mnt/<drive>/...`. With modern WSL the path is passed as a single argument, but a Windows user name containing spaces has not been tested.
+- The Win32 tray code uses raw `windows` crate bindings; the GUI is egui 0.29 (glow). Both are pinned in `Cargo.toml`.

@@ -5,6 +5,7 @@ mod config;
 mod gui;
 mod paths;
 mod runner;
+mod theme;
 mod tray;
 mod util;
 mod wsl;

@@ -10,7 +10,7 @@ A single-binary Rust Windows tray app (~3,600 LOC, no runtime dependencies). A r
 
 | Task | Command |
 |---|---|
-| Test | `cargo test` — 62 tests; the bash tests skip themselves if `bash` is not on PATH |
+| Test | `cargo test` — 63 tests; the bash tests skip themselves if `bash` is not on PATH |
 | Release exe | `cargo build --release` → `target/release/pullpilot.exe` |
 | Release + installer | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` → `dist\PullPilot-Setup-<version>.exe` (needs Inno Setup `ISCC.exe`) |
 | Inspect a generated action | `target/release/pullpilot.exe --list`, `--print-script <id>` (pipe the output — it is a GUI-subsystem binary) |
@@ -21,6 +21,7 @@ A single-binary Rust Windows tray app (~3,600 LOC, no runtime dependencies). A r
 - `src/runner.rs` — script generation (`native_script`, `wsl_script`), `build_steps`, `prepare`, `run_action`, most tests
 - `src/tray.rs` — tray icon, popup menu, message loop, `focus_existing_gui`
 - `src/gui.rs` — egui editor; `src/config.rs` — schema, seed, atomic save, normalization
+- `src/theme.rs` — palette, egui `Visuals`, and shared tab/selection-row widgets
 - `src/wsl.rs` — distro list, template parsing, `/mnt/<drive>` path mapping
 - `src/autostart.rs`, `src/paths.rs`, `src/util.rs`, `src/main.rs` — Run key, `PULLPILOT_HOME`, logging/ICO helpers, CLI dispatch
 - `build.rs` — embeds icon/version/manifest via `windres` (optional: warns and continues if missing)

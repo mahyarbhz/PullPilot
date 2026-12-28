@@ -9,16 +9,11 @@ use crate::autostart;
 use crate::config::{self, Action, Group, WtWindowMode};
 use crate::paths;
 use crate::runner;
+use crate::theme;
 use crate::util;
 use crate::wsl;
 
 const APP_TITLE: &str = "PullPilot";
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(99, 102, 241);
-const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
-const ERR_RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
-const DIMMED_TEXT: egui::Color32 = egui::Color32::from_rgb(96, 107, 122);
-const DIMMED_NUM: egui::Color32 = egui::Color32::from_rgb(76, 86, 100);
 const UNDO_NOTICE_SECS: u64 = 5;
 
 pub fn run() -> i32 {
@@ -190,7 +185,7 @@ fn drag_grip<Payload: Send + Sync + 'static>(
     let resp = ui
         .push_id(id_salt, |ui| {
             ui.add(
-                egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(MUTED))
+                egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(theme::MUTED))
                     .sense(egui::Sense::drag()),
             )
         })
@@ -279,9 +274,9 @@ fn paint_drop_line(ctx: &egui::Context, clip: egui::Rect, x0: f32, x1: f32, y: f
         .with_clip_rect(clip);
     painter.line_segment(
         [egui::pos2(x0, y), egui::pos2(x1, y)],
-        egui::Stroke::new(2.0, ACCENT),
+        egui::Stroke::new(2.0, theme::PRIMARY),
     );
-    painter.circle_filled(egui::pos2(x0, y), 3.0, ACCENT);
+    painter.circle_filled(egui::pos2(x0, y), 3.0, theme::PRIMARY);
 }
 
 fn command_row(
@@ -327,7 +322,7 @@ fn command_row(
         }
         let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
             .monospace()
-            .color(if dimmed { DIMMED_NUM } else { MUTED });
+            .color(if dimmed { theme::DIMMED_NUM } else { theme::MUTED });
         ui.add_sized([28.0, 24.0], egui::Label::new(num_label))
             .context_menu(|ui| {
                 if ui.button("Duplicate command").clicked() {
@@ -355,7 +350,7 @@ fn command_row(
                 .font(egui::TextStyle::Monospace)
                 .hint_text("shell command");
             if dimmed {
-                te = te.text_color(DIMMED_TEXT);
+                te = te.text_color(theme::DIMMED_TEXT);
             }
             let te_resp = ui.add(te);
             if te_resp.has_focus() {
@@ -473,11 +468,7 @@ struct PullPilotApp {
 impl PullPilotApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
-        ctx.set_visuals(egui::Visuals::dark());
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        ctx.set_style(style);
+        theme::apply(ctx);
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
@@ -676,7 +667,15 @@ impl PullPilotApp {
                 ui.label(text);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("{} Delete", ph::TRASH))
+                                    .color(theme::DESTRUCTIVE),
+                            ),
+                        )
+                        .clicked()
+                    {
                         do_delete = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -799,7 +798,7 @@ impl PullPilotApp {
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -56.0])
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .stroke(egui::Stroke::new(1.0, ACCENT))
+                    .stroke(egui::Stroke::new(1.0, theme::PRIMARY))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(message);
@@ -840,7 +839,7 @@ impl PullPilotApp {
                 egui::RichText::new(
                     "No groups yet. Click \"Add group\" to create one, then add actions and commands.",
                 )
-                .color(MUTED),
+                .color(theme::MUTED),
             );
             return;
         }
@@ -894,7 +893,7 @@ impl PullPilotApp {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!("No actions match \"{search_trim}\"."))
-                            .color(MUTED),
+                            .color(theme::MUTED),
                     );
                     return;
                 }
@@ -904,7 +903,7 @@ impl PullPilotApp {
                     };
                     let group = &mut self.config.groups[gi];
                     let gid = group.id.clone();
-                    let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let frame = theme::card(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let header_rect = egui::Rect::from_min_size(
                             ui.cursor().min,
@@ -1003,7 +1002,7 @@ impl PullPilotApp {
                         });
                         if group.actions.is_empty() {
                             ui.label(
-                                egui::RichText::new("No actions in this group yet.").small().color(MUTED),
+                                egui::RichText::new("No actions in this group yet.").small().color(theme::MUTED),
                             );
                         }
                         for ai in action_indices {
@@ -1020,9 +1019,7 @@ impl PullPilotApp {
                             };
                             let label = truncate_chars(&label, 30);
                             let display = if action.wsl { format!("{label}  ·  WSL") } else { label };
-                            let row_left = ui.cursor().left();
-                            let row_width = ui.available_width();
-                            let row = ui.horizontal(|ui| {
+                            let (row_resp, _) = theme::selectable_row(ui, is_sel, |ui, text_color| {
                                 let _ = drag_grip(
                                     ui,
                                     ("pullpilot_action_grip", gid.clone(), aid.clone()),
@@ -1030,49 +1027,49 @@ impl PullPilotApp {
                                     dnd_enabled,
                                     "Drag to reorder or move to another group (Alt+Up/Down)",
                                 );
-                                let resp = ui.add(egui::SelectableLabel::new(is_sel, display));
-                                let resp = resp.on_hover_text("Right-click to duplicate or run");
-                                if resp.clicked() {
-                                    ops.push(Op::SelectAction(gid.clone(), aid.clone()));
-                                }
-                                resp.context_menu(|ui| {
-                                    if ui.button("Duplicate action").clicked() {
-                                        ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
-                                        ui.close_menu();
-                                    }
-                                    let font_id = egui::TextStyle::Button.resolve(ui.style());
-                                    let mut run_label = egui::text::LayoutJob::default();
-                                    run_label.append(
-                                        "▶",
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id: font_id.clone(),
-                                            color: OK_GREEN,
-                                            valign: egui::Align::Center,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    run_label.append(
-                                        "  Run action",
-                                        0.0,
-                                        egui::TextFormat {
-                                            font_id,
-                                            color: ui.visuals().text_color(),
-                                            valign: egui::Align::Center,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    if ui.button(run_label).clicked() {
-                                        ops.push(Op::Run(gid.clone(), aid.clone()));
-                                        ui.close_menu();
-                                    }
-                                });
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(display).color(text_color))
+                                        .selectable(false),
+                                )
                             });
-                            let rect = egui::Rect::from_min_max(
-                                egui::pos2(row_left, row.response.rect.top()),
-                                egui::pos2(row_left + row_width, row.response.rect.bottom()),
-                            );
-                            action_rows.push((gid.clone(), aid.clone(), rect));
+                            let row_rect = row_resp.rect;
+                            let resp = row_resp.on_hover_text("Right-click to duplicate or run");
+                            if resp.clicked() {
+                                ops.push(Op::SelectAction(gid.clone(), aid.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Duplicate action").clicked() {
+                                    ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
+                                    ui.close_menu();
+                                }
+                                let font_id = egui::TextStyle::Button.resolve(ui.style());
+                                let mut run_label = egui::text::LayoutJob::default();
+                                run_label.append(
+                                    "▶",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: theme::PRIMARY,
+                                        valign: egui::Align::Center,
+                                        ..Default::default()
+                                    },
+                                );
+                                run_label.append(
+                                    "  Run action",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id,
+                                        color: ui.visuals().text_color(),
+                                        valign: egui::Align::Center,
+                                        ..Default::default()
+                                    },
+                                );
+                                if ui.button(run_label).clicked() {
+                                    ops.push(Op::Run(gid.clone(), aid.clone()));
+                                    ui.close_menu();
+                                }
+                            });
+                            action_rows.push((gid.clone(), aid.clone(), row_rect));
                         }
                         ui.add_space(2.0);
                         if ui.button(format!("{} Add action", ph::PLUS)).clicked() {
@@ -1144,7 +1141,7 @@ impl PullPilotApp {
                     egui::RichText::new(
                         "Select an action on the left, or create one with \"Add group\" and \"Add action\".",
                     )
-                    .color(MUTED),
+                    .color(theme::MUTED),
                 );
             });
             return;
@@ -1172,6 +1169,7 @@ impl PullPilotApp {
         let mut mark_dirty = false;
 
         egui::TopBottomPanel::bottom("run_bar")
+            .frame(theme::background_panel(&ui.style()))
             .show_separator_line(true)
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
@@ -1183,7 +1181,7 @@ impl PullPilotApp {
                         0.0,
                         egui::TextFormat {
                             font_id: font_id.clone(),
-                            color: OK_GREEN,
+                            color: theme::ON_PRIMARY,
                             valign: egui::Align::Center,
                             ..Default::default()
                         },
@@ -1193,17 +1191,26 @@ impl PullPilotApp {
                         0.0,
                         egui::TextFormat {
                             font_id,
-                            color: egui::Color32::WHITE,
+                            color: theme::ON_PRIMARY,
                             valign: egui::Align::Center,
                             ..Default::default()
                         },
                     );
-                    let btn = egui::Button::new(label)
-                        .fill(ACCENT)
-                        .stroke(egui::Stroke::NONE)
-                        .min_size(egui::vec2(160.0, 34.0));
-                    if ui
-                        .add_enabled(count > 0, btn)
+                    let btn = egui::Button::new(label).min_size(egui::vec2(160.0, 34.0));
+                    let run_resp = ui
+                        .scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.widgets.inactive.weak_bg_fill = theme::PRIMARY;
+                            v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                            v.widgets.hovered.weak_bg_fill = theme::PRIMARY_HOVER;
+                            v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                            v.widgets.active.weak_bg_fill = theme::PRIMARY_PRESSED;
+                            v.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme::ACTIVE);
+                            v.widgets.open.weak_bg_fill = theme::PRIMARY;
+                            ui.add_enabled(count > 0, btn)
+                        })
+                        .inner;
+                    if run_resp
                         .on_hover_text("Open Windows Terminal and run the commands in order")
                         .clicked()
                     {
@@ -1217,14 +1224,14 @@ impl PullPilotApp {
                             if wsl_on { "WSL (bash script)" } else { "local (PowerShell script)" }
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(theme::MUTED),
                     );
                     if let Some((msg, is_err)) = &status {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(msg)
                                     .small()
-                                    .color(if *is_err { ERR_RED } else { OK_GREEN }),
+                                    .color(if *is_err { theme::DESTRUCTIVE } else { theme::ACTIVE }),
                             );
                         });
                     }
@@ -1254,12 +1261,12 @@ impl PullPilotApp {
                 let list_clip = ui.clip_rect();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Group:").color(MUTED));
+                    ui.label(egui::RichText::new("Group:").color(theme::MUTED));
                     ui.label(egui::RichText::new(&group_name).strong());
                 });
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Action name").color(MUTED));
+                    ui.label(egui::RichText::new("Action name").color(theme::MUTED));
                     if ui
                         .add(egui::TextEdit::singleline(&mut action.name).desired_width(340.0))
                         .changed()
@@ -1271,7 +1278,7 @@ impl PullPilotApp {
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new(format!("{} Delete action", ph::TRASH))
-                                        .color(ERR_RED),
+                                        .color(theme::DESTRUCTIVE),
                                 )
                                 .small()
                                 .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
@@ -1303,7 +1310,7 @@ impl PullPilotApp {
                 }
                 if action.wsl {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Distro").color(MUTED));
+                        ui.label(egui::RichText::new("Distro").color(theme::MUTED));
                         let current = action.wsl_distro.clone().filter(|d| !d.trim().is_empty());
                         let shown = current
                             .clone()
@@ -1342,13 +1349,13 @@ impl PullPilotApp {
                             "Commands are written to a bash script and launched through the WSL template (see Settings).",
                         )
                         .small()
-                        .color(MUTED),
+                        .color(theme::MUTED),
                     );
                 }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Local directory").color(MUTED));
+                    ui.label(egui::RichText::new("Local directory").color(theme::MUTED));
                     let mut cwd = action.cwd.clone().unwrap_or_default();
                     let hint = if action.wsl {
                         "optional, e.g. ~/repos/my-app"
@@ -1392,14 +1399,14 @@ impl PullPilotApp {
                     ui.label(
                         egui::RichText::new("run top to bottom; a bare ssh host line runs the lines below it on that host")
                             .small()
-                            .color(MUTED),
+                            .color(theme::MUTED),
                     );
                 });
                 ui.add_space(4.0);
                 if action.commands.is_empty() {
                     ui.label(
                         egui::RichText::new("No commands yet — add at least one below.")
-                            .color(MUTED),
+                            .color(theme::MUTED),
                     );
                 }
                 let plan = runner::display_plan(&action.commands);
@@ -1426,12 +1433,12 @@ impl PullPilotApp {
                         runner::DisplayItem::SshBlock { ssh, host, commands } => {
                             let ssh_on = action.commands[ssh].enabled;
                             ui.add_space(2.0);
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                            theme::card(ui.style()).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 let header = ui.label(
                                     egui::RichText::new(runner::ssh_block_header(&host))
                                         .strong()
-                                        .color(if ssh_on { ACCENT } else { DIMMED_TEXT }),
+                                        .color(if ssh_on { theme::PRIMARY } else { theme::DIMMED_TEXT }),
                                 );
                                 if ssh_on {
                                     header.on_hover_text(
@@ -1569,7 +1576,7 @@ impl PullPilotApp {
         ui.heading("Settings");
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        theme::card(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("Startup").strong());
             ui.add_space(2.0);
@@ -1598,12 +1605,12 @@ impl PullPilotApp {
                     "Per-user entry under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run — no admin rights needed.",
                 )
                 .small()
-                .color(MUTED),
+                .color(theme::MUTED),
             );
         });
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        theme::card(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("Windows Terminal").strong());
             ui.add_space(2.0);
@@ -1629,12 +1636,12 @@ impl PullPilotApp {
                     "If Windows Terminal (wt.exe) is not installed, actions fall back to a plain console window.",
                 )
                 .small()
-                .color(MUTED),
+                .color(theme::MUTED),
             );
         });
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        theme::card(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("WSL").strong());
             ui.add_space(2.0);
@@ -1693,7 +1700,7 @@ impl PullPilotApp {
                     "Used for actions with \"Run in WSL\" enabled. {distro} = distro name, {script} = path of the generated bash script inside WSL (e.g. /mnt/c/.../run-….sh).",
                 )
                 .small()
-                .color(MUTED),
+                .color(theme::MUTED),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1712,18 +1719,18 @@ impl PullPilotApp {
         });
         ui.add_space(8.0);
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        theme::card(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("Files").strong());
             ui.add_space(2.0);
             let cpath = config::config_path();
             let ddir = paths::data_dir();
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Config:").color(MUTED));
+                ui.label(egui::RichText::new("Config:").color(theme::MUTED));
                 ui.label(egui::RichText::new(cpath.display().to_string()).monospace().small());
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Run scripts & log:").color(MUTED));
+                ui.label(egui::RichText::new("Run scripts & log:").color(theme::MUTED));
                 ui.label(egui::RichText::new(ddir.display().to_string()).monospace().small());
             });
             ui.add_space(4.0);
@@ -1743,7 +1750,7 @@ impl PullPilotApp {
                 env!("CARGO_PKG_VERSION")
             ))
             .small()
-            .color(MUTED),
+            .color(theme::MUTED),
         );
         if mark_dirty {
             self.mark_dirty();
@@ -1762,23 +1769,22 @@ impl eframe::App for PullPilotApp {
 
         let mut ops: Vec<Op> = Vec::new();
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top")
+            .frame(theme::background_panel(&ctx.style()))
+            .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("PullPilot")
-                        .heading()
-                        .strong()
-                        .color(ACCENT),
-                );
-                ui.add_space(14.0);
-                ui.selectable_value(&mut self.tab, Tab::Actions, "Actions");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+                if ui.add(theme::Tab::new("Actions", self.tab == Tab::Actions)).clicked() {
+                    self.tab = Tab::Actions;
+                }
+                if ui.add(theme::Tab::new("Settings", self.tab == Tab::Settings)).clicked() {
+                    self.tab = Tab::Settings;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.dirty {
-                        ui.label(egui::RichText::new("saving…").color(MUTED));
+                        ui.label(egui::RichText::new("saving…").color(theme::MUTED));
                     } else {
-                        ui.label(egui::RichText::new("all changes saved").color(MUTED));
+                        ui.label(egui::RichText::new("all changes saved").color(theme::MUTED));
                     }
                 });
             });
@@ -1788,6 +1794,8 @@ impl eframe::App for PullPilotApp {
         match self.tab {
             Tab::Actions => {
                 egui::SidePanel::left("projects")
+                    .frame(theme::background_panel(&ctx.style()))
+                    .show_separator_line(true)
                     .resizable(true)
                     .default_width(320.0)
                     .min_width(250.0)
@@ -2101,11 +2109,7 @@ mod tests {
 
     fn headless_ctx() -> egui::Context {
         let ctx = egui::Context::default();
-        ctx.set_visuals(egui::Visuals::dark());
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        ctx.set_style(style);
+        theme::apply(&ctx);
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
@@ -2133,6 +2137,36 @@ mod tests {
             collect_texts(&cs.shape, &mut v);
         }
         v
+    }
+
+    fn collect_rect_fills(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_rect_fills(s, out);
+                }
+            }
+            egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+            _ => {}
+        }
+    }
+
+    fn output_rect_fills(out: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            collect_rect_fills(&cs.shape, &mut v);
+        }
+        v
+    }
+
+    fn has_fill_at(
+        fills: &[(egui::Rect, egui::Color32)],
+        color: egui::Color32,
+        point: egui::Pos2,
+    ) -> bool {
+        fills
+            .iter()
+            .any(|(rect, fill)| *fill == color && rect.contains(point))
     }
 
     fn find_text(
@@ -2528,6 +2562,141 @@ mod tests {
         assert_eq!(app.config.groups[0].actions.len(), 2);
         assert_eq!(app.config.groups[0].actions[0].id, aid);
         assert!(app.undo.is_none());
+    }
+
+    #[test]
+    fn selection_states_do_not_shift_row_or_tab_text() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        // Sidebar row: unselected, selected and hovered must keep the label in
+        // exactly the same place.
+        let draw_row = |pointer: egui::Pos2,
+                        select_pull: bool|
+         -> (egui::Rect, Vec<(egui::Rect, egui::Color32)>) {
+            let ctx = headless_ctx();
+            let mut app = test_app();
+            let gid = app.config.groups[0].id.clone();
+            let pull = app.config.groups[0]
+                .actions
+                .iter()
+                .find(|a| a.name == "Pull")
+                .unwrap()
+                .id
+                .clone();
+            let other = app.config.groups[0]
+                .actions
+                .iter()
+                .find(|a| a.name != "Pull")
+                .unwrap()
+                .id
+                .clone();
+            app.selected = Some((gid, if select_pull { pull } else { other }));
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(pointer)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::SidePanel::left("selection_test_sidebar")
+                        .resizable(true)
+                        .default_width(320.0)
+                        .max_width(520.0)
+                        .show(ctx, |ui| app.projects_panel(ui, &mut ops));
+                },
+            );
+            (
+                find_text(&out, |t| t.starts_with("Pull")).unwrap(),
+                output_rect_fills(&out),
+            )
+        };
+        let (rest, rest_fills) = draw_row(egui::pos2(990.0, 690.0), false);
+        let (selected, selected_fills) = draw_row(egui::pos2(990.0, 690.0), true);
+        let (hovered, hover_fills) = draw_row(rest.center(), false);
+        for (name, rect) in [("selected", selected), ("hovered", hovered)] {
+            assert!(
+                (rest.min - rect.min).length() < 0.01 && (rest.max - rect.max).length() < 0.01,
+                "row label moved between states ({name}): {rest:?} vs {rect:?}"
+            );
+        }
+        assert!(!has_fill_at(&rest_fills, theme::SELECTED_FILL, rest.center()));
+        assert!(!has_fill_at(&rest_fills, theme::HOVER_FILL, rest.center()));
+        assert!(
+            has_fill_at(&selected_fills, theme::SELECTED_FILL, selected.center())
+                && selected_fills.iter().any(|(r, f)| *f == theme::ACTIVE
+                    && r.width() <= 4.0
+                    && r.height() >= 10.0
+                    && r.center().x < selected.left()),
+            "selected row needs its 15% active fill and 3px active bar"
+        );
+        assert!(
+            has_fill_at(&hover_fills, theme::HOVER_FILL, hovered.center())
+                && !has_fill_at(&hover_fills, theme::SELECTED_FILL, hovered.center()),
+            "hovered row needs the 6% text fill, distinct from selected"
+        );
+
+        // Top tabs: same check for selected, unselected and hover.
+        let draw_tab =
+            |selected: bool, pointer: egui::Pos2| -> (egui::Rect, Vec<(egui::Rect, egui::Color32)>) {
+                let ctx = headless_ctx();
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![egui::Event::PointerMoved(pointer)],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.add(theme::Tab::new("Actions", selected));
+                            ui.add(theme::Tab::new("Settings", !selected));
+                        });
+                    },
+                );
+                (
+                    find_text(&out, |t| t == "Actions").unwrap(),
+                    output_rect_fills(&out),
+                )
+            };
+        let (tab_sel, tab_sel_fills) = draw_tab(true, egui::pos2(990.0, 690.0));
+        let (tab_unsel, tab_unsel_fills) = draw_tab(false, egui::pos2(990.0, 690.0));
+        let (tab_hover, tab_hover_fills) = draw_tab(false, tab_unsel.center());
+        assert!((tab_sel.min - tab_unsel.min).length() < 0.01);
+        assert!((tab_sel.min - tab_hover.min).length() < 0.01);
+        assert!(has_fill_at(
+            &tab_sel_fills,
+            theme::HOVER_FILL,
+            tab_sel.center()
+        ) == false);
+        let underline = tab_sel_fills
+            .iter()
+            .find(|(r, f)| *f == theme::ACTIVE && r.height() <= 3.0 && r.top() >= tab_sel.bottom() - 1.0)
+            .expect("selected tab needs its 2px active underline")
+            .0;
+        assert!(
+            (underline.width() - tab_sel.width()).abs() < 0.5,
+            "tab underline must match the label width: {:?} vs {:?}",
+            underline.width(),
+            tab_sel.width()
+        );
+        assert!(
+            (underline.center().x - tab_sel.center().x).abs() < 0.5,
+            "tab underline must be centered under the label"
+        );
+        assert!(!tab_unsel_fills
+            .iter()
+            .any(|(r, f)| *f == theme::SELECTED_FILL && r.intersects(tab_unsel)));
+        assert!(has_fill_at(&tab_hover_fills, theme::HOVER_FILL, tab_hover.center()));
+        let hovered_tab = tab_hover_fills
+            .iter()
+            .find(|(r, f)| *f == theme::HOVER_FILL && r.contains(tab_hover.center()))
+            .expect("hovered tab fill")
+            .0;
+        assert!(
+            (hovered_tab.center().x - tab_hover.center().x).abs() < 0.5
+                && (hovered_tab.center().y - tab_hover.center().y).abs() < 0.5,
+            "tab label must be centered in its button"
+        );
+        assert!(!has_fill_at(&tab_unsel_fills, theme::HOVER_FILL, tab_unsel.center()));
     }
 
     #[test]

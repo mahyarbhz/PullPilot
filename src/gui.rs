@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use egui_phosphor::regular as ph;
 
 use crate::autostart;
 use crate::config::{self, Action, Group, WtWindowMode};
@@ -137,12 +138,20 @@ fn filter_groups(groups: &[Group], query: &str) -> Vec<Option<Vec<usize>>> {
         .collect()
 }
 
+/// Small icon-only button with a tooltip, using the Phosphor icon font.
+fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> bool {
+    ui.add(egui::Button::new(icon).small())
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
 fn command_row(
     ui: &mut egui::Ui,
     cmd: &mut config::Command,
     ci: usize,
     inherited_dim: bool,
     cmd_ops: &mut Vec<(usize, CmdOp)>,
+    focused_cmd: &mut Option<usize>,
 ) -> bool {
     let mut mark_dirty = false;
     let dimmed = inherited_dim || !cmd.enabled;
@@ -173,6 +182,7 @@ fn command_row(
             });
         let width = (ui.available_width() - 225.0).max(160.0);
         let mut te = egui::TextEdit::multiline(&mut cmd.text)
+            .id(egui::Id::new(("pullpilot_cmd_text", ci)))
             .desired_rows(1)
             .desired_width(width)
             .font(egui::TextStyle::Monospace)
@@ -181,6 +191,9 @@ fn command_row(
             te = te.text_color(DIMMED_TEXT);
         }
         let te_resp = ui.add(te);
+        if te_resp.has_focus() {
+            *focused_cmd = Some(ci);
+        }
         if te_resp.changed() {
             mark_dirty = true;
         }
@@ -194,32 +207,16 @@ fn command_row(
                 ui.close_menu();
             }
         });
-        if ui
-            .add(egui::Button::new("⧉").small())
-            .on_hover_text("Duplicate command")
-            .clicked()
-        {
+        if icon_button(ui, ph::COPY, "Duplicate command (Ctrl+D)") {
             cmd_ops.push((ci, CmdOp::Dup));
         }
-        if ui
-            .add(egui::Button::new("⏶").small())
-            .on_hover_text("Move up")
-            .clicked()
-        {
+        if icon_button(ui, ph::ARROW_UP, "Move command up") {
             cmd_ops.push((ci, CmdOp::Up));
         }
-        if ui
-            .add(egui::Button::new("⏷").small())
-            .on_hover_text("Move down")
-            .clicked()
-        {
+        if icon_button(ui, ph::ARROW_DOWN, "Move command down") {
             cmd_ops.push((ci, CmdOp::Down));
         }
-        if ui
-            .add(egui::Button::new("🗑").small())
-            .on_hover_text("Delete command")
-            .clicked()
-        {
+        if icon_button(ui, ph::TRASH, "Delete command") {
             cmd_ops.push((ci, CmdOp::Del));
         }
     });
@@ -280,6 +277,9 @@ impl PullPilotApp {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         ctx.set_style(style);
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
 
         let config = config::load_or_seed();
         let selected = config
@@ -523,7 +523,7 @@ impl PullPilotApp {
             ui.label(egui::RichText::new("Projects").strong().size(16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button("➕ Group")
+                    .button(format!("{} Group", ph::PLUS))
                     .on_hover_text("Add a new group (project)")
                     .clicked()
                 {
@@ -538,7 +538,7 @@ impl PullPilotApp {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "No groups yet. Click \"➕ Group\" to create one, then add actions and commands.",
+                    "No groups yet. Click \"Add group\" to create one, then add actions and commands.",
                 )
                 .color(MUTED),
             );
@@ -578,25 +578,13 @@ impl PullPilotApp {
                             if resp.changed() {
                                 mark_dirty = true;
                             }
-                            if ui
-                                .add(egui::Button::new("⏶").small())
-                                .on_hover_text("Move group up")
-                                .clicked()
-                            {
+                            if icon_button(ui, ph::ARROW_UP, "Move group up") {
                                 ops.push(Op::MoveGroup(gid.clone(), -1));
                             }
-                            if ui
-                                .add(egui::Button::new("⏷").small())
-                                .on_hover_text("Move group down")
-                                .clicked()
-                            {
+                            if icon_button(ui, ph::ARROW_DOWN, "Move group down") {
                                 ops.push(Op::MoveGroup(gid.clone(), 1));
                             }
-                            if ui
-                                .add(egui::Button::new("🗑").small())
-                                .on_hover_text("Delete group")
-                                .clicked()
-                            {
+                            if icon_button(ui, ph::TRASH, "Delete group") {
                                 ops.push(Op::DeleteGroup(gid.clone()));
                             }
                         });
@@ -626,7 +614,7 @@ impl PullPilotApp {
                                     ops.push(Op::SelectAction(gid.clone(), aid.clone()));
                                 }
                                 resp.context_menu(|ui| {
-                                    if ui.button("Duplicate").clicked() {
+                                    if ui.button("Duplicate action").clicked() {
                                         ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
                                         ui.close_menu();
                                     }
@@ -660,18 +648,10 @@ impl PullPilotApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(egui::Button::new("⏷").small())
-                                            .on_hover_text("Move down")
-                                            .clicked()
-                                        {
+                                        if icon_button(ui, ph::ARROW_DOWN, "Move action down") {
                                             ops.push(Op::MoveAction(gid.clone(), aid.clone(), 1));
                                         }
-                                        if ui
-                                            .add(egui::Button::new("⏶").small())
-                                            .on_hover_text("Move up")
-                                            .clicked()
-                                        {
+                                        if icon_button(ui, ph::ARROW_UP, "Move action up") {
                                             ops.push(Op::MoveAction(gid.clone(), aid.clone(), -1));
                                         }
                                     },
@@ -679,7 +659,7 @@ impl PullPilotApp {
                             });
                         }
                         ui.add_space(2.0);
-                        if ui.button("➕ Add action").clicked() {
+                        if ui.button(format!("{} Add action", ph::PLUS)).clicked() {
                             ops.push(Op::AddAction(gid.clone()));
                         }
                     });
@@ -699,7 +679,7 @@ impl PullPilotApp {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Select an action on the left, or create one with \"➕ Group\" and \"➕ Add action\".",
+                        "Select an action on the left, or create one with \"Add group\" and \"Add action\".",
                     )
                     .color(MUTED),
                 );
@@ -794,6 +774,9 @@ impl PullPilotApp {
         }
 
         let action = &mut self.config.groups[gi].actions[ai];
+        let ctrl_d = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D));
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -816,7 +799,8 @@ impl PullPilotApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("🗑 Delete action").color(ERR_RED),
+                                    egui::RichText::new(format!("{} Delete action", ph::TRASH))
+                                        .color(ERR_RED),
                                 )
                                 .small()
                                 .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
@@ -825,6 +809,19 @@ impl PullPilotApp {
                             .clicked()
                         {
                             ops.push(Op::DeleteAction(gid.clone(), aid.clone()));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(format!("{} Duplicate action", ph::COPY))
+                                    .small()
+                                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
+                            )
+                            .on_hover_text(
+                                "Copy this action with all its commands and settings (name gets \" (copy)\")",
+                            )
+                            .clicked()
+                        {
+                            ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
                         }
                     });
                 });
@@ -936,10 +933,18 @@ impl PullPilotApp {
                 }
                 let plan = runner::display_plan(&action.commands);
                 let mut cmd_ops: Vec<(usize, CmdOp)> = Vec::new();
+                let mut focused_cmd: Option<usize> = None;
                 for item in plan {
                     match item {
                         runner::DisplayItem::Local(ci) => {
-                            if command_row(ui, &mut action.commands[ci], ci, false, &mut cmd_ops) {
+                            if command_row(
+                                ui,
+                                &mut action.commands[ci],
+                                ci,
+                                false,
+                                &mut cmd_ops,
+                                &mut focused_cmd,
+                            ) {
                                 mark_dirty = true;
                             }
                         }
@@ -968,6 +973,7 @@ impl PullPilotApp {
                                     ssh,
                                     false,
                                     &mut cmd_ops,
+                                    &mut focused_cmd,
                                 ) {
                                     mark_dirty = true;
                                 }
@@ -979,6 +985,7 @@ impl PullPilotApp {
                                             ci,
                                             !ssh_on,
                                             &mut cmd_ops,
+                                            &mut focused_cmd,
                                         ) {
                                             mark_dirty = true;
                                         }
@@ -987,6 +994,11 @@ impl PullPilotApp {
                             });
                             ui.add_space(2.0);
                         }
+                    }
+                }
+                if ctrl_d {
+                    if let Some(ci) = focused_cmd {
+                        cmd_ops.push((ci, CmdOp::Dup));
                     }
                 }
                 for (ci, op) in cmd_ops {
@@ -1010,16 +1022,14 @@ impl PullPilotApp {
                             }
                         }
                         CmdOp::Dup => {
-                            if ci < action.commands.len() {
-                                let copy = action.commands[ci].clone();
-                                action.commands.insert(ci + 1, copy);
+                            if action.duplicate_command(ci) {
                                 mark_dirty = true;
                             }
                         }
                     }
                 }
                 ui.add_space(2.0);
-                if ui.button("➕ Add command").clicked() {
+                if ui.button(format!("{} Add command", ph::PLUS)).clicked() {
                     action.commands.push(config::Command::new(""));
                     mark_dirty = true;
                 }
@@ -1415,5 +1425,76 @@ mod tests {
             });
         }
         assert_eq!(search, "pull");
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_only_the_focused_command() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut app = PullPilotApp {
+            config: config::Config::default(),
+            selected: None,
+            tab: Tab::Actions,
+            dirty: false,
+            dirty_since: None,
+            status: None,
+            distros: Vec::new(),
+            autostart_on: false,
+            confirm: None,
+            position_checked: true,
+            search: String::new(),
+        };
+        app.selected = Some((
+            app.config.groups[0].id.clone(),
+            app.config.groups[0].actions[0].id.clone(),
+        ));
+        let screen =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let draw = |ctx: &egui::Context, app: &mut PullPilotApp, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.editor_panel(ui, &mut ops);
+                    });
+                    for op in ops {
+                        app.apply(op);
+                    }
+                },
+            );
+        };
+        let ctrl_d = || {
+            vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]
+        };
+        draw(&ctx, &mut app, Vec::new());
+        assert_eq!(app.config.groups[0].actions[0].commands.len(), 2);
+        // Nothing focused: Ctrl+D must not touch the commands.
+        draw(&ctx, &mut app, ctrl_d());
+        assert_eq!(app.config.groups[0].actions[0].commands.len(), 2);
+        // Focus the first command's text box, then press Ctrl+D.
+        ctx.memory_mut(|m| {
+            m.request_focus(egui::Id::new(("pullpilot_cmd_text", 0usize)));
+        });
+        draw(&ctx, &mut app, Vec::new());
+        draw(&ctx, &mut app, ctrl_d());
+        let cmds = &app.config.groups[0].actions[0].commands;
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0].text, "git pull --rebase");
+        assert_eq!(cmds[1].text, "git pull --rebase");
+        assert_eq!(cmds[2].text, "git log -1 --oneline");
     }
 }

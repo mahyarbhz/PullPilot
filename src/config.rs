@@ -164,28 +164,40 @@ impl Action {
         }
     }
 
-    /// A copy of this action with a fresh id and a " copy" suffix on the name.
+    /// A copy of this action with a fresh id and a " (copy)" suffix on the name.
     pub fn duplicate(&self) -> Self {
         let mut copy = self.clone();
         copy.id = util::new_id("a");
         copy.name = next_copy_name(&self.name);
         copy
     }
+
+    /// Insert a copy of the command at `index` right below it, keeping its
+    /// enabled state. Returns whether the index was valid.
+    pub fn duplicate_command(&mut self, index: usize) -> bool {
+        if index >= self.commands.len() {
+            return false;
+        }
+        let copy = self.commands[index].clone();
+        self.commands.insert(index + 1, copy);
+        true
+    }
 }
 
-/// "Pull" -> "Pull copy", "Pull copy" -> "Pull copy 2", "Pull copy 2" -> "Pull copy 3".
+/// "Pull" -> "Pull (copy)", "Pull (copy)" -> "Pull (copy 2)",
+/// "Pull (copy 2)" -> "Pull (copy 3)".
 fn next_copy_name(name: &str) -> String {
     let base = name.trim();
     let base = if base.is_empty() { "Untitled action" } else { base };
-    if let Some(prefix) = base.strip_suffix(" copy") {
-        return format!("{prefix} copy 2");
+    if let Some(prefix) = base.strip_suffix(" (copy)") {
+        return format!("{prefix} (copy 2)");
     }
-    if let Some((prefix, n)) = base.rsplit_once(" copy ") {
-        if let Ok(num) = n.parse::<u32>() {
-            return format!("{prefix} copy {}", num + 1);
+    if let Some((prefix, n)) = base.rsplit_once(" (copy ") {
+        if let Some(num) = n.strip_suffix(')').and_then(|n| n.parse::<u32>().ok()) {
+            return format!("{prefix} (copy {})", num + 1);
         }
     }
-    format!("{base} copy")
+    format!("{base} (copy)")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -460,7 +472,7 @@ mod tests {
         a.commands.push(Command { text: "skipped step".into(), enabled: false });
         let b = a.duplicate();
         assert_ne!(a.id, b.id);
-        assert_eq!(b.name, "Pull copy");
+        assert_eq!(b.name, "Pull (copy)");
         assert_eq!(b.wsl, a.wsl);
         assert_eq!(b.wsl_distro, a.wsl_distro);
         assert_eq!(b.cwd, a.cwd);
@@ -468,10 +480,31 @@ mod tests {
         assert_eq!(b.keep_open, a.keep_open);
         assert_eq!(b.commands, a.commands);
         assert!(!b.commands[1].enabled);
-        assert_eq!(b.duplicate().name, "Pull copy 2");
-        assert_eq!(b.duplicate().duplicate().name, "Pull copy 3");
+        assert_eq!(b.duplicate().name, "Pull (copy 2)");
+        assert_eq!(b.duplicate().duplicate().name, "Pull (copy 3)");
         let blank = Action::new("   ");
-        assert_eq!(blank.duplicate().name, "Untitled action copy");
+        assert_eq!(blank.duplicate().name, "Untitled action (copy)");
+        // A name that already ends in a number is not mistaken for a copy counter.
+        assert_eq!(Action::new("Deploy 2").duplicate().name, "Deploy 2 (copy)");
+    }
+
+    #[test]
+    fn duplicate_command_inserts_copy_below_and_keeps_enabled() {
+        let mut a = Action::new("Deploy");
+        a.commands.push(Command { text: "git pull".into(), enabled: true });
+        a.commands.push(Command { text: "skipped".into(), enabled: false });
+        assert!(a.duplicate_command(0));
+        assert_eq!(a.commands.len(), 3);
+        assert_eq!(a.commands[0].text, "git pull");
+        assert_eq!(a.commands[1].text, "git pull");
+        assert!(a.commands[1].enabled);
+        assert_eq!(a.commands[2].text, "skipped");
+        assert!(a.duplicate_command(2));
+        assert_eq!(a.commands.len(), 4);
+        assert_eq!(a.commands[3].text, "skipped");
+        assert!(!a.commands[3].enabled);
+        assert!(!a.duplicate_command(4));
+        assert_eq!(a.commands.len(), 4);
     }
 
     #[test]
@@ -486,7 +519,7 @@ mod tests {
         assert_eq!(actions[0].id, aid);
         assert_eq!(actions[1].id, sel.1);
         assert_ne!(sel.1, aid);
-        assert_eq!(actions[1].name, "Pull copy");
+        assert_eq!(actions[1].name, "Pull (copy)");
         assert_eq!(actions[1].commands, actions[0].commands);
         assert_eq!(actions[2].name, "Restart");
         assert!(c.duplicate_action(&gid, "missing").is_none());

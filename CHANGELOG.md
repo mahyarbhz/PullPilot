@@ -9,8 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - Per-command enable/disable checkbox in the editor: an unchecked command stays in the list (dimmed) but is skipped by both the PowerShell and bash script generators. In `config.json` an enabled command stays a plain string and a disabled one is stored as `{"text": "...", "enabled": false}`; both forms load.
 - Search box above the sidebar actions list, matching group names, action names and command text (case-insensitive).
-- Duplicate command: a button on each command row and a right-click menu on command rows (**Duplicate command**, **Delete command**). A duplicate is inserted right below the original and keeps its enabled state.
-- Action duplication and a right-click menu on actions in the editor sidebar (**Duplicate**, **Run action**). A duplicate gets a new id, a ` copy` / ` copy 2` name, is inserted right below the original and becomes selected.
+- Duplicate command: a button on each command row and a right-click menu on command rows (**Duplicate command**, **Delete command**). A duplicate is inserted right below the original and keeps its enabled state. **Ctrl+D** while a command's text box is focused duplicates that command.
+- **Duplicate action** button in the action editor header (and the sidebar right-click menu, formerly **Duplicate**): copies the action with all its commands and settings, gives it a new id and names it `<name> (copy)` (`(copy 2)`, `(copy 3)` for further copies), inserts it right below the original and selects it.
+- Icon buttons across the editor (duplicate, move up/down, delete, add) now use the Phosphor icon set (`egui-phosphor` 0.7, matching egui 0.29) with tooltips on every icon button.
 - MIT license (`LICENSE`) with `license = "MIT"` in `Cargo.toml` and a License section in the README.
 - SSH blocks: a bare `ssh [options] host` line followed by more command lines now runs those lines on the remote host in one interactive login shell (`ssh -t user@host '"$SHELL" -lic …'`) instead of blocking in an interactive session. `-t` is inserted unless `-t`/`-T` is already present; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code fails the action. Works for local (PowerShell) and WSL (bash) actions.
 

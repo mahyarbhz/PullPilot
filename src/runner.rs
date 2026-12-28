@@ -33,7 +33,9 @@ fn first_enabled_exit(cmds: &[ConfigCommand], from: usize) -> Option<usize> {
 
 /// Enabled commands of an action, trimmed, blank lines dropped. A disabled bare
 /// `ssh host` line skips its block, so the lines below it never run locally; an
-/// enabled `exit` line ends a block and the lines after it continue normally.
+/// enabled `exit` line ends a block and the lines after it continue normally. A
+/// stray `exit` outside a block ends the action without being emitted as a shell
+/// command (it must not kill PullPilot's result-writing wrapper).
 pub fn clean_commands(action: &Action) -> Vec<String> {
     let cmds = &action.commands;
     let cmd_count = cmds.len();
@@ -77,6 +79,13 @@ pub fn clean_commands(action: &Action) -> Vec<String> {
                 i = e + 1;
                 continue;
             }
+            break;
+        }
+        if is_exit_command(text) {
+            // A leftover `exit` outside any ssh block ends the action, but it is
+            // not emitted as a script line: running `exit` would terminate
+            // PullPilot's wrapper before it writes the result file, leaving the
+            // run stuck in "running".
             break;
         }
         out.push(text.to_string());
@@ -325,14 +334,16 @@ fn build_steps(cmds: &[String]) -> Vec<Step> {
                     // -t before the host: ssh stops parsing options at the host
                     format!("{} -t {}", cmd[..b.host_start].trim_end(), &cmd[b.host_start..b.prefix_end])
                 };
-                let remote_end = (i + 1..cmds.len())
-                    .find(|&j| is_exit_command(&cmds[j]))
-                    .map(|j| j + 1)
-                    .unwrap_or(cmds.len());
+                let exit_idx = (i + 1..cmds.len()).find(|&j| is_exit_command(&cmds[j]));
+                let remote_end = exit_idx.map(|j| j + 1).unwrap_or(cmds.len());
+                // The closing `exit` is PullPilot syntax, not a remote command:
+                // sending it would end the login shell early (and, with
+                // stop-on-error off, bypass the wrapper's own exit status).
+                let commands_end = if exit_idx.is_some() { remote_end - 1 } else { remote_end };
                 out.push(Step::Remote {
                     label: cmd.clone(),
                     login,
-                    commands: cmds[i + 1..remote_end].to_vec(),
+                    commands: cmds[i + 1..commands_end].to_vec(),
                 });
                 i = remote_end;
                 continue;
@@ -1351,7 +1362,8 @@ Invoke-PullPilotAction
         assert!(s.contains("[1/3] echo before"), "{s}");
         assert!(s.contains("[2/3] ssh example-host"), "{s}");
         assert!(s.contains("[3/3] echo after"), "{s}");
-        assert!(s.contains("set -e\ncd /srv/app\nexit"), "{s}");
+        assert!(s.contains("set -e\ncd /srv/app'''"), "{s}");
+        assert!(!s.contains("/srv/app\nexit"), "closing exit must not be sent to the remote shell:\n{s}");
         assert!(s.contains("    echo after\n"), "line after exit must be a local step:\n{s}");
         assert!(!s.contains("exit\necho after"), "line after exit leaked into remote body:\n{s}");
         assert_eq!(s.matches("$__pp_step_rc = $LASTEXITCODE").count(), 3);
@@ -1362,10 +1374,103 @@ Invoke-PullPilotAction
         assert!(s.contains("[1/3] echo before"), "{s}");
         assert!(s.contains("[2/3] ssh example-host"), "{s}");
         assert!(s.contains("[3/3] echo after"), "{s}");
-        assert!(s.contains("set -e\ncd /srv/app\nexit"), "{s}");
+        assert!(s.contains("set -e\ncd /srv/app'"), "{s}");
+        assert!(!s.contains("\nexit'"), "closing exit must not be sent to the remote shell:\n{s}");
         assert!(s.contains("    echo after\n"), "line after exit must be a local step:\n{s}");
         assert!(!s.contains("exit\necho after"), "line after exit leaked into remote body:\n{s}");
         assert_eq!(s.matches("__pp_step_rc=$?").count(), 3);
+    }
+
+    #[test]
+    fn stray_local_exit_finishes_the_action_and_writes_the_result() {
+        if !have("bash", "-c") || !have("powershell.exe", "-NoLogo") {
+            return;
+        }
+        // Same shape as a real action: two ssh blocks closed with exit, plus a
+        // leftover local exit at the end. The local exit must not terminate the
+        // generated script before it records the run result.
+        let mut a = action(&[
+            "ssh papatty",
+            "cd ~/papatty-bot",
+            "git pull",
+            "pnpm pm2:deploy",
+            "exit",
+            "ssh sistack",
+            "exit",
+            "exit",
+        ]);
+        a.wsl = true;
+        a.keep_open = false;
+        a.stop_on_error = false;
+        let steps = build_steps(&clean_commands(&a));
+        assert_eq!(steps.len(), 2);
+        assert!(matches!(&steps[1], Step::Remote { commands, .. } if commands.is_empty()));
+        let s = wsl_script_for_run(&group(), &a, "Ubuntu", Some("run.result"));
+        assert!(!s.contains("    exit\n"), "local exit must not be emitted:\n{s}");
+
+        let base = std::env::temp_dir().join(format!("pp-stray-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("run.sh"), &s).unwrap();
+        std::fs::write(
+            base.join("driver.sh"),
+            "ssh() { return 0; }\n. ./run.sh\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("driver.sh")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        let result = std::fs::read_to_string(base.join("run.result"))
+            .expect("run result file must be written despite the stray exit");
+        assert_eq!(crate::runs::parse_result(&result).map(|(c, _)| c), Some(0), "{result}");
+
+        // Native (PowerShell) actions get the same protection.
+        let mut n = action(&["Write-Output done", "exit"]);
+        n.keep_open = false;
+        let result_path = base.join("native.result");
+        let s = native_script_for_run(&group(), &n, Some(&result_path.to_string_lossy()));
+        std::fs::write(base.join("run.ps1"), &s).unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(base.join("run.ps1"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let result = std::fs::read_to_string(&result_path)
+            .expect("native run result file must be written despite the stray exit");
+        assert_eq!(crate::runs::parse_result(&result).map(|(c, _)| c), Some(0), "{result}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn closing_ssh_exit_is_only_a_block_delimiter() {
+        let a = action(&["ssh example-host", "cd /srv/app", "exit"]);
+        let steps = build_steps(&clean_commands(&a));
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            Step::Remote { commands, .. } => assert_eq!(commands, &vec!["cd /srv/app".to_string()]),
+            _ => panic!("expected a remote step"),
+        }
+        // stop-on-error off: an earlier failure is still reported even when the
+        // block ends with a closing exit marker (the closing exit is not wrapped
+        // in __pp_step, and the body's final `exit $__pp_fail` still runs).
+        let mut b = action(&["ssh example-host", "false", "exit"]);
+        b.wsl = true;
+        b.stop_on_error = false;
+        let cmds = match &build_steps(&clean_commands(&b))[0] {
+            Step::Remote { commands, .. } => commands.clone(),
+            _ => panic!("expected a remote step"),
+        };
+        assert_eq!(cmds, vec!["false".to_string()]);
+        let body = remote_body(&cmds, false);
+        assert!(body.contains("__pp_step 'false'"), "{body}");
+        assert!(!body.contains("'exit'"), "{body}");
+        assert_eq!(body.matches("exit $__pp_fail").count(), 1, "{body}");
     }
 
     #[test]

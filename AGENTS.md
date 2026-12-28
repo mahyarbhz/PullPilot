@@ -10,7 +10,7 @@ A single-binary Rust Windows tray app (~3,600 LOC, no runtime dependencies). A r
 
 | Task | Command |
 |---|---|
-| Test | `cargo test` — 30 tests; the bash tests skip themselves if `bash` is not on PATH |
+| Test | `cargo test` — 46 tests; the bash tests skip themselves if `bash` is not on PATH |
 | Release exe | `cargo build --release` → `target/release/pullpilot.exe` |
 | Release + installer | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` → `dist\PullPilot-Setup-<version>.exe` (needs Inno Setup `ISCC.exe`) |
 | Inspect a generated action | `target/release/pullpilot.exe --list`, `--print-script <id>` (pipe the output — it is a GUI-subsystem binary) |

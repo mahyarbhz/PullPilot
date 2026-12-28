@@ -15,11 +15,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - SSH blocks: a bare `ssh [options] host` line followed by more command lines now runs those lines on the remote host in one interactive login shell (`ssh -t user@host '"$SHELL" -lic …'`) instead of blocking in an interactive session. `-t` is inserted unless `-t`/`-T` is already present; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code fails the action. Works for local (PowerShell) and WSL (bash) actions.
 
 ### Changed
+- The editor now shows each SSH block visually: a framed group headed `On: <host> (SSH)` containing the ssh line and its commands indented below, while local commands stay unframed. A disabled ssh line dims the header and explains in a tooltip that its commands are skipped.
+- Unchecked commands are dimmed more strongly, and disabling an ssh line dims the whole block below it (including still-checked sub-commands, with a tooltip explaining they are skipped).
+- An `exit` line (`exit`, `exit 0`, `exit;`) closes an SSH block: it runs as the last remote command and the lines after it are treated as ordinary local commands again (or the start of another SSH block). Disabling an ssh line skips its block only up to the enabled `exit`, so later lines still run; a disabled `exit` does not close the block.
+- The action field previously labelled **Working directory** is now **Local directory**, since it applies to local lines before the first SSH block (the `cwd` config key is unchanged).
 - The **Delete action** button moved from the sidebar action row into the action editor page (still with a confirmation prompt), so the sidebar is for picking actions and the editor is where an action is edited or removed.
 - **Run action** now shows a green play icon (in the sidebar right-click menu and the bottom run bar); the **Delete action** button is ~25% taller so it sits better beside the action name field.
 - The seeded example group is now generic (`Example project` / `g_example`, working directory `~/example-project`) instead of a project-specific name, so a first-run config makes sense for any user.
 
 ### Fixed
+- Disabling a bare `ssh host` line now skips its entire block: the lines below it are no longer emitted as local commands in either the PowerShell or the bash script (previously they ran locally after the ssh line was filtered out). Covered by generator tests in both shells plus a real bash execution test.
 - The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears: the button and field are laid out right-to-left in one row so the field takes the exact remaining width (panel capped at 520 px). Added a headless egui test asserting the panel width stays stable while the search text changes.
 - The sidebar search box keeps focus after the first typed character: it now has a stable egui id, so the appearing "Clear" button no longer changes the auto-id and drops focus. Added a headless egui test typing "pull" one character per frame.
 - The Start Menu shortcut no longer forces `--gui`: it starts the tray daemon so the tray icon appears; if PullPilot is already running, launching it again opens or focuses the editor instead of exiting silently.

@@ -5,7 +5,7 @@ A tiny Windows tray app that runs your pull / restart / server-update routines i
 - Lives in the system tray (Windows 11 keeps new icons in the hidden-icons chevron; drag it to the taskbar if you prefer it visible) and starts with Windows.
 - Right-click the tray icon to **open the editor**, **run an action directly** (one submenu per group), toggle **Start with Windows**, or **Quit**.
 - **Groups (projects) → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
-- Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal. A bare `ssh host` line with more commands below it runs those commands on the remote host in one session.
+- Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal. A bare `ssh host` line with more commands below it runs those commands on the remote host in one session; disabling the `ssh` line skips that whole block.
 - Shipped example actions: Example project → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
 
 ## Memory footprint
@@ -60,7 +60,7 @@ Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMS
   - **Quit PullPilot** (closes the editor window if open and removes the tray icon)
 - **Editor → Actions**:
   - left: search box (filters groups and actions by group name, action name or command text); groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder, right-click menu (**Duplicate**, **Run action**) and **➕ Add action**
-  - right: action name, **🗑 Delete action** (with confirmation), **Run in WSL** (+ optional distro override), working directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list — each row has a checkbox to skip that command without deleting it, a duplicate button and a right-click menu (**Duplicate command**, **Delete command**), reorder/delete buttons — and **▶ Run action**
+  - right: action name, **🗑 Delete action** (with confirmation), **Run in WSL** (+ optional distro override), local directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list — each row has a checkbox to skip that command without deleting it, a duplicate button and a right-click menu (**Duplicate command**, **Delete command**), reorder/delete buttons. Local commands are unframed; each SSH block is shown in a framed group with an **On: host (SSH)** header, its ssh line and the commands that run on that host. Disabled commands are dimmed more strongly, and disabling an ssh line also dims the whole block below it — and **▶ Run action**
   - changes are saved automatically (`%APPDATA%\PullPilot\config.json`)
 - **Editor → Settings**:
   - **Startup**: Start PullPilot when I sign in (HKCU Run key)
@@ -82,7 +82,7 @@ Notes:
 
 - Command text is never placed on `wt.exe`'s own command line — it always goes through a script file, so Windows Terminal's `;` command delimiter cannot be triggered by your commands.
 - Native actions are PowerShell syntax (Windows PowerShell 5.1 is on every Windows). WSL actions are bash syntax. Remote commands are just commands, e.g. `ssh deploy@host "cd /srv/app && git pull --rebase"`; interactive password/passphrase prompts work because the tab is a real terminal.
-- **SSH blocks:** a bare `ssh [options] user@host` line (no remote command on it) with more command lines after it is turned into one ssh step — `ssh -t user@host '"$SHELL" -lic 'set -e` + the following lines — so those lines run on the remote host instead of blocking in an interactive shell or running locally after you exit it. The remote script runs in an interactive login shell of the account's own shell, exactly like a manual `ssh` login, so rc-file PATH entries (pnpm, nvm, rbenv, …) are available. `-t` is added unless the line already has `-t`/`-T`; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code stops the action. A bare `ssh host` as the last line stays an ordinary interactive session.
+- **SSH blocks:** a bare `ssh [options] user@host` line (no remote command on it) with more command lines after it is turned into one ssh step — `ssh -t user@host '"$SHELL" -lic 'set -e` + the following lines — so those lines run on the remote host instead of blocking in an interactive shell or running locally after you exit it. The remote script runs in an interactive login shell of the account's own shell, exactly like a manual `ssh` login, so rc-file PATH entries (pnpm, nvm, rbenv, …) are available. `-t` is added unless the line already has `-t`/`-T`; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code stops the action. A bare `ssh host` as the last line stays an ordinary interactive session. **Disabling the ssh line skips its whole block** rather than letting the lines below run locally. An `exit` line (also `exit 0` / `exit;`) **closes the block**: it runs as the last remote command, and the lines after it are ordinary commands again (local, or another ssh block).
 - If a run fails and "Keep tab open" is off, Windows Terminal keeps the tab visible with the non-zero exit code (its default "close on graceful exit" behaviour).
 
 ## Configuration
@@ -120,7 +120,7 @@ Notes:
 
 - `wt_window_mode`: `"new"` (`wt -w new`) or `"reuse"` (`wt -w 0`).
 - `wsl_distro` per action: `null` = use `default_wsl_distro`.
-- `cwd`: optional; `~` / `~/x` expand to `$HOME` for WSL actions; PowerShell paths for local actions.
+- `cwd`: optional local directory, applied before the action's steps (`~` / `~/x` expand to `$HOME` for WSL actions; PowerShell paths for local actions). Lines inside an SSH block run on the remote host, so `cwd` only affects local lines before that block (and the ssh client itself).
 - Missing fields fall back to defaults. A corrupt `config.json` is moved to `config.invalid-<timestamp>.json` and a fresh example config is seeded (never silently overwritten).
 - Set `PULLPILOT_HOME=<dir>` to keep config (`<dir>\config`) and data (`<dir>\data`) somewhere else — used by the tests.
 
@@ -160,7 +160,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 37 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action. (The bash tests skip themselves if no `bash` is on PATH.)
+`cargo test` → 46 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action; disabled `ssh` lines skip their blocks in both generators and in a real bash run; `exit` closes a block so later lines run normally (and a disabled `exit` does not); and the editor's SSH-block display plan maps local rows and framed blocks (including multiple blocks separated by `exit`) to the right command indices. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified behaviour
 

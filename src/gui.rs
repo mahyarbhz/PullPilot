@@ -16,6 +16,8 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(99, 102, 241);
 const OK_GREEN: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
 const ERR_RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const DIMMED_TEXT: egui::Color32 = egui::Color32::from_rgb(96, 107, 122);
+const DIMMED_NUM: egui::Color32 = egui::Color32::from_rgb(76, 86, 100);
 
 pub fn run() -> i32 {
     if crate::tray::focus_existing_gui() {
@@ -133,6 +135,95 @@ fn filter_groups(groups: &[Group], query: &str) -> Vec<Option<Vec<usize>>> {
             }
         })
         .collect()
+}
+
+fn command_row(
+    ui: &mut egui::Ui,
+    cmd: &mut config::Command,
+    ci: usize,
+    inherited_dim: bool,
+    cmd_ops: &mut Vec<(usize, CmdOp)>,
+) -> bool {
+    let mut mark_dirty = false;
+    let dimmed = inherited_dim || !cmd.enabled;
+    ui.horizontal(|ui| {
+        let checkbox = ui
+            .add(egui::Checkbox::without_text(&mut cmd.enabled))
+            .on_hover_text(if inherited_dim && cmd.enabled {
+                "Skipped because the ssh line above it is disabled"
+            } else {
+                "Run this command (unchecked = skipped when the action runs)"
+            });
+        if checkbox.changed() {
+            mark_dirty = true;
+        }
+        let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
+            .monospace()
+            .color(if dimmed { DIMMED_NUM } else { MUTED });
+        ui.add_sized([28.0, 24.0], egui::Label::new(num_label))
+            .context_menu(|ui| {
+                if ui.button("Duplicate command").clicked() {
+                    cmd_ops.push((ci, CmdOp::Dup));
+                    ui.close_menu();
+                }
+                if ui.button("Delete command").clicked() {
+                    cmd_ops.push((ci, CmdOp::Del));
+                    ui.close_menu();
+                }
+            });
+        let width = (ui.available_width() - 225.0).max(160.0);
+        let mut te = egui::TextEdit::multiline(&mut cmd.text)
+            .desired_rows(1)
+            .desired_width(width)
+            .font(egui::TextStyle::Monospace)
+            .hint_text("shell command");
+        if dimmed {
+            te = te.text_color(DIMMED_TEXT);
+        }
+        let te_resp = ui.add(te);
+        if te_resp.changed() {
+            mark_dirty = true;
+        }
+        te_resp.context_menu(|ui| {
+            if ui.button("Duplicate command").clicked() {
+                cmd_ops.push((ci, CmdOp::Dup));
+                ui.close_menu();
+            }
+            if ui.button("Delete command").clicked() {
+                cmd_ops.push((ci, CmdOp::Del));
+                ui.close_menu();
+            }
+        });
+        if ui
+            .add(egui::Button::new("⧉").small())
+            .on_hover_text("Duplicate command")
+            .clicked()
+        {
+            cmd_ops.push((ci, CmdOp::Dup));
+        }
+        if ui
+            .add(egui::Button::new("⏶").small())
+            .on_hover_text("Move up")
+            .clicked()
+        {
+            cmd_ops.push((ci, CmdOp::Up));
+        }
+        if ui
+            .add(egui::Button::new("⏷").small())
+            .on_hover_text("Move down")
+            .clicked()
+        {
+            cmd_ops.push((ci, CmdOp::Down));
+        }
+        if ui
+            .add(egui::Button::new("🗑").small())
+            .on_hover_text("Delete command")
+            .clicked()
+        {
+            cmd_ops.push((ci, CmdOp::Del));
+        }
+    });
+    mark_dirty
 }
 
 #[derive(Clone, PartialEq)]
@@ -789,7 +880,7 @@ impl PullPilotApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Working directory").color(MUTED));
+                    ui.label(egui::RichText::new("Local directory").color(MUTED));
                     let mut cwd = action.cwd.clone().unwrap_or_default();
                     let hint = if action.wsl {
                         "optional, e.g. ~/projects/my-app"
@@ -843,87 +934,60 @@ impl PullPilotApp {
                             .color(MUTED),
                     );
                 }
-                let n = action.commands.len();
+                let plan = runner::display_plan(&action.commands);
                 let mut cmd_ops: Vec<(usize, CmdOp)> = Vec::new();
-                for (ci, cmd) in action.commands.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Checkbox::without_text(&mut cmd.enabled))
-                            .on_hover_text("Run this command (unchecked = skipped when the action runs)")
-                            .changed()
-                        {
-                            mark_dirty = true;
-                        }
-                        let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
-                            .monospace()
-                            .color(if cmd.enabled {
-                                MUTED
-                            } else {
-                                egui::Color32::from_rgb(88, 99, 112)
-                            });
-                        ui.add_sized([28.0, 24.0], egui::Label::new(num_label))
-                            .context_menu(|ui| {
-                                if ui.button("Duplicate command").clicked() {
-                                    cmd_ops.push((ci, CmdOp::Dup));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Delete command").clicked() {
-                                    cmd_ops.push((ci, CmdOp::Del));
-                                    ui.close_menu();
-                                }
-                            });
-                        let width = (ui.available_width() - 225.0).max(160.0);
-                        let mut te = egui::TextEdit::multiline(&mut cmd.text)
-                            .desired_rows(1)
-                            .desired_width(width)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("shell command");
-                        if !cmd.enabled {
-                            te = te.text_color(MUTED);
-                        }
-                        let te_resp = ui.add(te);
-                        if te_resp.changed() {
-                            mark_dirty = true;
-                        }
-                        te_resp.context_menu(|ui| {
-                            if ui.button("Duplicate command").clicked() {
-                                cmd_ops.push((ci, CmdOp::Dup));
-                                ui.close_menu();
+                for item in plan {
+                    match item {
+                        runner::DisplayItem::Local(ci) => {
+                            if command_row(ui, &mut action.commands[ci], ci, false, &mut cmd_ops) {
+                                mark_dirty = true;
                             }
-                            if ui.button("Delete command").clicked() {
-                                cmd_ops.push((ci, CmdOp::Del));
-                                ui.close_menu();
-                            }
-                        });
-                        if ui
-                            .add(egui::Button::new("⧉").small())
-                            .on_hover_text("Duplicate command")
-                            .clicked()
-                        {
-                            cmd_ops.push((ci, CmdOp::Dup));
                         }
-                        if ui
-                            .add(egui::Button::new("⏶").small())
-                            .on_hover_text("Move up")
-                            .clicked()
-                        {
-                            cmd_ops.push((ci, CmdOp::Up));
+                        runner::DisplayItem::SshBlock { ssh, host, commands } => {
+                            let ssh_on = action.commands[ssh].enabled;
+                            ui.add_space(2.0);
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let header = ui.label(
+                                    egui::RichText::new(runner::ssh_block_header(&host))
+                                        .strong()
+                                        .color(if ssh_on { ACCENT } else { DIMMED_TEXT }),
+                                );
+                                if ssh_on {
+                                    header.on_hover_text(
+                                        "The lines below run on this host in one SSH session",
+                                    );
+                                } else {
+                                    header.on_hover_text(
+                                        "This ssh line is disabled, so its commands are skipped",
+                                    );
+                                }
+                                if command_row(
+                                    ui,
+                                    &mut action.commands[ssh],
+                                    ssh,
+                                    false,
+                                    &mut cmd_ops,
+                                ) {
+                                    mark_dirty = true;
+                                }
+                                ui.indent(format!("ssh_block_{ssh}"), |ui| {
+                                    for ci in commands {
+                                        if command_row(
+                                            ui,
+                                            &mut action.commands[ci],
+                                            ci,
+                                            !ssh_on,
+                                            &mut cmd_ops,
+                                        ) {
+                                            mark_dirty = true;
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(2.0);
                         }
-                        if ui
-                            .add(egui::Button::new("⏷").small())
-                            .on_hover_text("Move down")
-                            .clicked()
-                        {
-                            cmd_ops.push((ci, CmdOp::Down));
-                        }
-                        if ui
-                            .add(egui::Button::new("🗑").small())
-                            .on_hover_text("Delete command")
-                            .clicked()
-                        {
-                            cmd_ops.push((ci, CmdOp::Del));
-                        }
-                    });
+                    }
                 }
                 for (ci, op) in cmd_ops {
                     match op {
@@ -959,7 +1023,6 @@ impl PullPilotApp {
                     action.commands.push(config::Command::new(""));
                     mark_dirty = true;
                 }
-                let _ = n;
                 ui.add_space(12.0);
             });
 

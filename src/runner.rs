@@ -4,19 +4,127 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use crate::config::{Action, Group, Settings};
+use crate::config::{Action, Command as ConfigCommand, Group, Settings};
 use crate::util;
 use crate::wsl;
 
-/// Enabled commands of an action, trimmed, blank lines dropped.
+fn has_enabled_nonblank(cmds: &[ConfigCommand]) -> bool {
+    cmds.iter().any(|c| c.enabled && !c.text.trim().is_empty())
+}
+
+/// `exit` / `exit 0` / `exit;` — a command that ends the remote SSH shell and
+/// therefore closes the block.
+fn is_exit_command(cmd: &str) -> bool {
+    let t = cmd.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let first = t.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
+    first == "exit"
+}
+
+/// Index of the first enabled, non-blank `exit` command at or after `from`.
+fn first_enabled_exit(cmds: &[ConfigCommand], from: usize) -> Option<usize> {
+    (from..cmds.len()).find(|&j| {
+        let c = &cmds[j];
+        c.enabled && !c.text.trim().is_empty() && is_exit_command(&c.text)
+    })
+}
+
+/// Enabled commands of an action, trimmed, blank lines dropped. A disabled bare
+/// `ssh host` line skips its block, so the lines below it never run locally; an
+/// enabled `exit` line ends a block and the lines after it continue normally.
 pub fn clean_commands(action: &Action) -> Vec<String> {
-    action
-        .commands
-        .iter()
-        .filter(|c| c.enabled)
-        .map(|c| c.text.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .collect()
+    let cmds = &action.commands;
+    let cmd_count = cmds.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < cmd_count {
+        let c = &cmds[i];
+        let text = c.text.trim();
+        if text.is_empty() {
+            i += 1;
+            continue;
+        }
+        let bare_ssh = bare_ssh_login(text).is_some();
+        if !c.enabled {
+            if bare_ssh && has_enabled_nonblank(&cmds[i + 1..]) {
+                if let Some(exit_idx) = first_enabled_exit(cmds, i + 1) {
+                    i = exit_idx + 1; // skip the block through its closing `exit`
+                    continue;
+                }
+                break; // no closing `exit`: the block runs to the end
+            }
+            i += 1;
+            continue;
+        }
+        if bare_ssh && has_enabled_nonblank(&cmds[i + 1..]) {
+            // Enabled block opener: keep it and the enabled lines up to and
+            // including the closing `exit` (or the end); `build_steps` folds them
+            // into one remote step.
+            out.push(text.to_string());
+            let exit_idx = first_enabled_exit(cmds, i + 1);
+            let end_inclusive = exit_idx.unwrap_or(cmd_count - 1);
+            for rest in &cmds[i + 1..=end_inclusive] {
+                if rest.enabled {
+                    let t = rest.text.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+            if let Some(e) = exit_idx {
+                i = e + 1;
+                continue;
+            }
+            break;
+        }
+        out.push(text.to_string());
+        i += 1;
+    }
+    out
+}
+
+/// How the editor lays out an action's commands: plain local rows and framed
+/// SSH blocks whose header names the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayItem {
+    Local(usize),
+    SshBlock { ssh: usize, host: String, commands: Vec<usize> },
+}
+
+pub fn ssh_block_header(host: &str) -> String {
+    format!("On: {host} (SSH)")
+}
+
+/// Partition raw command indices for display. A bare `ssh host` line with at
+/// least one enabled non-blank command below it opens a block that runs up to
+/// and including the first enabled `exit` line (or to the end), matching
+/// `clean_commands`/`build_steps`, even when the ssh line itself is disabled.
+pub fn display_plan(commands: &[ConfigCommand]) -> Vec<DisplayItem> {
+    let mut out = Vec::new();
+    let n = commands.len();
+    let mut i = 0usize;
+    while i < n {
+        let text = commands[i].text.trim();
+        if !text.is_empty() {
+            if let Some(b) = bare_ssh_login(text) {
+                if has_enabled_nonblank(&commands[i + 1..]) {
+                    let end_inclusive = first_enabled_exit(commands, i + 1).unwrap_or(n - 1);
+                    out.push(DisplayItem::SshBlock {
+                        ssh: i,
+                        host: text[b.host_start..b.prefix_end].to_string(),
+                        commands: ((i + 1)..=end_inclusive).collect(),
+                    });
+                    i = end_inclusive + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(DisplayItem::Local(i));
+        i += 1;
+    }
+    out
 }
 
 /// One executable step of an action: a single shell line, or an SSH login plus
@@ -202,10 +310,13 @@ fn bare_ssh_login(cmd: &str) -> Option<BareSsh> {
 }
 
 /// Group commands into steps: a bare `ssh host` line with more lines after it
-/// turns into one SSH step running those lines on the remote host.
+/// turns into one SSH step running those lines on the remote host; an `exit`
+/// line closes that step, so lines after it are ordinary steps again.
 fn build_steps(cmds: &[String]) -> Vec<Step> {
     let mut out = Vec::new();
-    for (i, cmd) in cmds.iter().enumerate() {
+    let mut i = 0usize;
+    while i < cmds.len() {
+        let cmd = &cmds[i];
         if i + 1 < cmds.len() {
             if let Some(b) = bare_ssh_login(cmd) {
                 let login = if b.tty_flag_present {
@@ -214,15 +325,21 @@ fn build_steps(cmds: &[String]) -> Vec<Step> {
                     // -t before the host: ssh stops parsing options at the host
                     format!("{} -t {}", cmd[..b.host_start].trim_end(), &cmd[b.host_start..b.prefix_end])
                 };
+                let remote_end = (i + 1..cmds.len())
+                    .find(|&j| is_exit_command(&cmds[j]))
+                    .map(|j| j + 1)
+                    .unwrap_or(cmds.len());
                 out.push(Step::Remote {
                     label: cmd.clone(),
                     login,
-                    commands: cmds[i + 1..].to_vec(),
+                    commands: cmds[i + 1..remote_end].to_vec(),
                 });
-                break;
+                i = remote_end;
+                continue;
             }
         }
         out.push(Step::Line(cmd.clone()));
+        i += 1;
     }
     out
 }
@@ -336,7 +453,7 @@ pub fn native_script(group: &Group, action: &Action) -> String {
         s.push_str(&format!(
             "    if (-not (Test-Path -LiteralPath {})) {{\n        Write-Host {} -ForegroundColor Red\n        $script:__pp_rc = 1\n        return\n    }}\n",
             ps_sq(cwd),
-            ps_sq(&format!("Working directory not found: {cwd}"))
+            ps_sq(&format!("Local directory not found: {cwd}"))
         ));
         s.push_str(&format!("    Set-Location -LiteralPath {}\n", ps_sq(cwd)));
     }
@@ -407,7 +524,7 @@ pub fn wsl_script(group: &Group, action: &Action, distro: &str) -> String {
         s.push_str(&format!(
             "    cd -- {} || {{ printf '\\033[1;31m%s\\033[0m\\n' {}; return 1; }}\n",
             bash_cd_target(cwd),
-            bash_sq(&format!("Working directory not found: {cwd}"))
+            bash_sq(&format!("Local directory not found: {cwd}"))
         ));
     }
 
@@ -1019,6 +1136,218 @@ Invoke-PullPilotAction
             "{s}"
         );
         assert_eq!(s.matches("$__pp_step_rc = $LASTEXITCODE").count(), 1);
+    }
+
+    #[test]
+    fn disabled_ssh_line_skips_its_whole_block_in_both_generators() {
+        let mut a = action(&["echo before", "ssh example-host", "echo remote-one", "echo remote-two"]);
+        a.commands[1].enabled = false;
+        assert_eq!(clean_commands(&a), vec!["echo before"]);
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/1] echo before"), "{s}");
+        assert!(!s.contains("ssh"), "disabled ssh line must not be emitted:\n{s}");
+        assert!(!s.contains("remote-one"), "block line ran locally:\n{s}");
+        assert!(!s.contains("remote-two"), "block line ran locally:\n{s}");
+
+        let mut w = action(&["echo before", "ssh example-host", "echo remote-one", "echo remote-two"]);
+        w.wsl = true;
+        w.commands[1].enabled = false;
+        let s = wsl_script(&group(), &w, "Ubuntu");
+        assert!(s.contains("[1/1] echo before"), "{s}");
+        assert!(!s.contains("ssh"), "disabled ssh line must not be emitted:\n{s}");
+        assert!(!s.contains("remote-one"), "block line ran locally:\n{s}");
+        assert!(!s.contains("remote-two"), "block line ran locally:\n{s}");
+    }
+
+    #[test]
+    fn action_with_only_a_disabled_ssh_block_has_no_steps() {
+        let mut a = action(&["ssh example-host", "echo remote"]);
+        a.commands[0].enabled = false;
+        assert!(clean_commands(&a).is_empty());
+        let s = native_script(&group(), &a);
+        assert!(!s.contains("ssh"), "{s}");
+        assert!(!s.contains("echo remote"), "{s}");
+        assert!(!s.contains("[1/"), "{s}");
+    }
+
+    #[test]
+    fn disabled_command_inside_ssh_block_is_skipped_remotely() {
+        let mut a = action(&["ssh example-host", "echo one", "echo skip-me", "echo two"]);
+        a.wsl = true;
+        a.commands[2].enabled = false;
+        let s = wsl_script(&group(), &a, "Ubuntu");
+        assert!(s.contains("set -e\necho one\necho two"), "{s}");
+        assert!(!s.contains("skip-me"), "{s}");
+        assert_eq!(s.matches("__pp_step_rc=$?").count(), 1);
+    }
+
+    #[test]
+    fn display_plan_frames_ssh_blocks_and_matches_execution() {
+        let cmds: Vec<ConfigCommand> = vec![
+            "echo local".into(),
+            "ssh -p 2222 deploy@example-host".into(),
+            "cd /srv/app".into(),
+            "git pull".into(),
+        ];
+        assert_eq!(
+            display_plan(&cmds),
+            vec![
+                DisplayItem::Local(0),
+                DisplayItem::SshBlock {
+                    ssh: 1,
+                    host: "deploy@example-host".into(),
+                    commands: vec![2, 3],
+                },
+            ]
+        );
+        assert_eq!(ssh_block_header("deploy@example-host"), "On: deploy@example-host (SSH)");
+
+        // a disabled ssh line still shows its block header so its skipped lines are clear
+        let mut disabled = cmds.clone();
+        disabled[1].enabled = false;
+        assert_eq!(
+            display_plan(&disabled)[1],
+            DisplayItem::SshBlock {
+                ssh: 1,
+                host: "deploy@example-host".into(),
+                commands: vec![2, 3],
+            }
+        );
+
+        // ssh with a remote command, or a bare ssh as the last line, stays a local row
+        let one_off: Vec<ConfigCommand> = vec!["ssh deploy@host \"uptime\"".into(), "echo local".into()];
+        assert_eq!(display_plan(&one_off), vec![DisplayItem::Local(0), DisplayItem::Local(1)]);
+        let last: Vec<ConfigCommand> = vec!["echo before".into(), "ssh deploy@host".into()];
+        assert_eq!(display_plan(&last), vec![DisplayItem::Local(0), DisplayItem::Local(1)]);
+    }
+
+    #[test]
+    fn wsl_script_disabled_ssh_block_never_runs_locally() {
+        if !have("bash", "-c") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-disabled-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("run.sh");
+        let mut a = action(&["echo LOCAL_OK", "ssh example-host", "echo REMOTE_SHOULD_NOT_RUN"]);
+        a.wsl = true;
+        a.keep_open = false;
+        a.commands[1].enabled = false;
+        std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
+        let out = std::process::Command::new("bash").arg("run.sh").current_dir(&base).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        assert!(stdout.contains("LOCAL_OK"), "{stdout}");
+        assert!(!stdout.contains("REMOTE_SHOULD_NOT_RUN"), "{stdout}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ssh_exit_closes_the_block_and_later_lines_run_normally() {
+        let a = action(&["echo before", "ssh example-host", "cd /srv/app", "exit", "echo after"]);
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/3] echo before"), "{s}");
+        assert!(s.contains("[2/3] ssh example-host"), "{s}");
+        assert!(s.contains("[3/3] echo after"), "{s}");
+        assert!(s.contains("set -e\ncd /srv/app\nexit"), "{s}");
+        assert!(s.contains("    echo after\n"), "line after exit must be a local step:\n{s}");
+        assert!(!s.contains("exit\necho after"), "line after exit leaked into remote body:\n{s}");
+        assert_eq!(s.matches("$__pp_step_rc = $LASTEXITCODE").count(), 3);
+
+        let mut w = a.clone();
+        w.wsl = true;
+        let s = wsl_script(&group(), &w, "Ubuntu");
+        assert!(s.contains("[1/3] echo before"), "{s}");
+        assert!(s.contains("[2/3] ssh example-host"), "{s}");
+        assert!(s.contains("[3/3] echo after"), "{s}");
+        assert!(s.contains("set -e\ncd /srv/app\nexit"), "{s}");
+        assert!(s.contains("    echo after\n"), "line after exit must be a local step:\n{s}");
+        assert!(!s.contains("exit\necho after"), "line after exit leaked into remote body:\n{s}");
+        assert_eq!(s.matches("__pp_step_rc=$?").count(), 3);
+    }
+
+    #[test]
+    fn disabled_ssh_block_stops_at_exit_so_later_lines_still_run() {
+        let mut a = action(&["echo before", "ssh example-host", "echo remote", "exit", "echo after"]);
+        a.commands[1].enabled = false;
+        assert_eq!(clean_commands(&a), vec!["echo before", "echo after"]);
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/2] echo before"), "{s}");
+        assert!(s.contains("[2/2] echo after"), "{s}");
+        assert!(!s.contains("ssh"), "{s}");
+        assert!(!s.contains("echo remote"), "{s}");
+
+        let mut w = a.clone();
+        w.wsl = true;
+        let s = wsl_script(&group(), &w, "Ubuntu");
+        assert!(s.contains("[1/2] echo before"), "{s}");
+        assert!(s.contains("[2/2] echo after"), "{s}");
+        assert!(!s.contains("ssh"), "{s}");
+        assert!(!s.contains("echo remote"), "{s}");
+    }
+
+    #[test]
+    fn disabled_exit_inside_ssh_block_does_not_close_it() {
+        let mut a = action(&["ssh example-host", "echo one", "exit", "echo two"]);
+        a.commands[2].enabled = false;
+        assert_eq!(clean_commands(&a), vec!["ssh example-host", "echo one", "echo two"]);
+        let s = native_script(&group(), &a);
+        assert!(s.contains("[1/1] ssh example-host"), "{s}");
+        assert!(s.contains("set -e\necho one\necho two"), "{s}");
+        assert!(!s.contains("\n    echo two\n"), "still-remote line must not run locally:\n{s}");
+    }
+
+    #[test]
+    fn display_plan_closes_ssh_blocks_at_exit_and_keeps_later_rows_local() {
+        let cmds: Vec<ConfigCommand> = vec![
+            "echo local".into(),
+            "ssh example-host".into(),
+            "cd /srv/app".into(),
+            "exit".into(),
+            "echo between".into(),
+            "ssh other-host".into(),
+            "uptime".into(),
+            "exit 0".into(),
+            "echo end".into(),
+        ];
+        assert_eq!(
+            display_plan(&cmds),
+            vec![
+                DisplayItem::Local(0),
+                DisplayItem::SshBlock {
+                    ssh: 1,
+                    host: "example-host".into(),
+                    commands: vec![2, 3],
+                },
+                DisplayItem::Local(4),
+                DisplayItem::SshBlock {
+                    ssh: 5,
+                    host: "other-host".into(),
+                    commands: vec![6, 7],
+                },
+                DisplayItem::Local(8),
+            ]
+        );
+
+        // a disabled ssh block still ends at its exit, so what follows is local
+        let mut disabled = vec![
+            "ssh example-host".into(),
+            "echo remote".into(),
+            "exit".into(),
+            "echo after".into(),
+        ];
+        disabled[0] = ConfigCommand { text: "ssh example-host".into(), enabled: false };
+        assert_eq!(
+            display_plan(&disabled),
+            vec![
+                DisplayItem::SshBlock {
+                    ssh: 0,
+                    host: "example-host".into(),
+                    commands: vec![1, 2],
+                },
+                DisplayItem::Local(3),
+            ]
+        );
     }
 
     #[test]

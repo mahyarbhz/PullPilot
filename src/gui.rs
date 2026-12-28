@@ -19,6 +19,7 @@ const ERR_RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
 const DIMMED_TEXT: egui::Color32 = egui::Color32::from_rgb(96, 107, 122);
 const DIMMED_NUM: egui::Color32 = egui::Color32::from_rgb(76, 86, 100);
+const UNDO_NOTICE_SECS: u64 = 5;
 
 pub fn run() -> i32 {
     if crate::tray::focus_existing_gui() {
@@ -145,17 +146,175 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> bool {
         .clicked()
 }
 
+/// Render row buttons only when `visible`, but always reserve the same space so
+/// showing/hiding them never shifts the row layout.
+fn with_row_buttons<R>(
+    ui: &mut egui::Ui,
+    visible: bool,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    if visible {
+        add(ui)
+    } else {
+        ui.scope_builder(egui::UiBuilder::new().invisible(), add).inner
+    }
+}
+
+#[derive(Clone)]
+struct DragAction {
+    from_gid: String,
+    aid: String,
+}
+
+#[derive(Clone)]
+struct DragGroup {
+    gid: String,
+}
+
+#[derive(Clone)]
+struct DragCommand {
+    gid: String,
+    aid: String,
+    index: usize,
+}
+
+/// Six-dot grip used as the drag source for a row. Holding the pointer still
+/// leaves clicks on the rest of the row untouched.
+fn drag_grip<Payload: Send + Sync + 'static>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    payload: Payload,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = ui
+        .push_id(id_salt, |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(MUTED))
+                    .sense(egui::Sense::drag()),
+            )
+        })
+        .inner;
+    if enabled {
+        resp.dnd_set_drag_payload(payload);
+    } else {
+        let _ = payload;
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Where dropping a dragged action would insert: target group, action to insert
+/// before (`None` = append), the y of the insertion indicator and its x range.
+fn action_drop_target(
+    pointer: egui::Pos2,
+    group_frames: &[(String, egui::Rect)],
+    action_rows: &[(String, String, egui::Rect)],
+) -> Option<(String, Option<String>, f32, f32, f32)> {
+    let (gid, frame) = group_frames
+        .iter()
+        .find(|(_, r)| r.expand2(egui::vec2(0.0, 4.0)).contains(pointer))?;
+    let x0 = frame.left() + 6.0;
+    let x1 = frame.right() - 6.0;
+    let rows: Vec<&(String, String, egui::Rect)> =
+        action_rows.iter().filter(|(g, _, _)| g == gid).collect();
+    if rows.is_empty() {
+        return Some((gid.clone(), None, frame.top() + 34.0, x0, x1));
+    }
+    for (_, aid, rect) in &rows {
+        if pointer.y < rect.center().y {
+            return Some((gid.clone(), Some(aid.clone()), rect.top() - 2.0, x0, x1));
+        }
+    }
+    let last = rows.last().unwrap().2;
+    Some((gid.clone(), None, last.bottom() + 2.0, x0, x1))
+}
+
+/// Where dropping a dragged group would insert: the group to insert before
+/// (`None` = append) and the insertion indicator line.
+fn group_drop_target(
+    pointer: egui::Pos2,
+    group_frames: &[(String, egui::Rect)],
+    clip: egui::Rect,
+) -> Option<(Option<String>, f32, f32, f32)> {
+    if group_frames.is_empty() || !clip.contains(pointer) {
+        return None;
+    }
+    let x0 = group_frames.iter().map(|(_, r)| r.left()).fold(f32::INFINITY, f32::min);
+    let x1 = group_frames.iter().map(|(_, r)| r.right()).fold(f32::NEG_INFINITY, f32::max);
+    for (gid, rect) in group_frames {
+        if pointer.y < rect.center().y {
+            return Some((Some(gid.clone()), rect.top() - 3.0, x0, x1));
+        }
+    }
+    let last = group_frames.last().unwrap().1;
+    Some((None, last.bottom() + 3.0, x0, x1))
+}
+
+/// Where dropping a dragged command would insert: command index to insert
+/// before (`None` = append) and the insertion indicator line.
+fn command_drop_target(
+    pointer: egui::Pos2,
+    rows: &[(usize, egui::Rect)],
+) -> Option<(Option<usize>, f32, f32, f32)> {
+    if rows.is_empty() {
+        return None;
+    }
+    let x0 = rows.iter().map(|(_, r)| r.left()).fold(f32::INFINITY, f32::min);
+    let x1 = rows.iter().map(|(_, r)| r.right()).fold(f32::NEG_INFINITY, f32::max);
+    for (ci, rect) in rows {
+        if pointer.y < rect.center().y {
+            return Some((Some(*ci), rect.top() - 2.0, x0, x1));
+        }
+    }
+    let last = rows.last().unwrap().1;
+    Some((None, last.bottom() + 2.0, x0, x1))
+}
+
+fn paint_drop_line(ctx: &egui::Context, clip: egui::Rect, x0: f32, x1: f32, y: f32) {
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("pullpilot_dnd_indicator"),
+        ))
+        .with_clip_rect(clip);
+    painter.line_segment(
+        [egui::pos2(x0, y), egui::pos2(x1, y)],
+        egui::Stroke::new(2.0, ACCENT),
+    );
+    painter.circle_filled(egui::pos2(x0, y), 3.0, ACCENT);
+}
+
 fn command_row(
     ui: &mut egui::Ui,
     cmd: &mut config::Command,
     ci: usize,
     inherited_dim: bool,
+    gid: &str,
+    aid: &str,
     cmd_ops: &mut Vec<(usize, CmdOp)>,
     focused_cmd: &mut Option<usize>,
+    cmd_rows: &mut Vec<(usize, egui::Rect)>,
 ) -> bool {
     let mut mark_dirty = false;
     let dimmed = inherited_dim || !cmd.enabled;
-    ui.horizontal(|ui| {
+    let row_left = ui.cursor().left();
+    let row_width = ui.available_width();
+    let row_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        egui::vec2(row_width, ui.spacing().interact_size.y.max(24.0) + 8.0),
+    );
+    let row_hovered = ui.rect_contains_pointer(row_rect);
+    let te_id = egui::Id::new(("pullpilot_cmd_text", ci));
+    let row_focused = ui.memory(|m| m.has_focus(te_id));
+    let show_buttons = row_hovered || row_focused;
+    let inner = ui.horizontal(|ui| {
+        drag_grip(
+            ui,
+            ("pullpilot_cmd_grip", ci),
+            DragCommand { gid: gid.to_string(), aid: aid.to_string(), index: ci },
+            true,
+            "Drag to reorder commands",
+        );
         let checkbox = ui
             .add(egui::Checkbox::without_text(&mut cmd.enabled))
             .on_hover_text(if inherited_dim && cmd.enabled {
@@ -180,46 +339,48 @@ fn command_row(
                     ui.close_menu();
                 }
             });
-        let width = (ui.available_width() - 225.0).max(160.0);
-        let mut te = egui::TextEdit::multiline(&mut cmd.text)
-            .id(egui::Id::new(("pullpilot_cmd_text", ci)))
-            .desired_rows(1)
-            .desired_width(width)
-            .font(egui::TextStyle::Monospace)
-            .hint_text("shell command");
-        if dimmed {
-            te = te.text_color(DIMMED_TEXT);
-        }
-        let te_resp = ui.add(te);
-        if te_resp.has_focus() {
-            *focused_cmd = Some(ci);
-        }
-        if te_resp.changed() {
-            mark_dirty = true;
-        }
-        te_resp.context_menu(|ui| {
-            if ui.button("Duplicate command").clicked() {
-                cmd_ops.push((ci, CmdOp::Dup));
-                ui.close_menu();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            with_row_buttons(ui, show_buttons, |ui| {
+                if icon_button(ui, ph::TRASH, "Delete command") {
+                    cmd_ops.push((ci, CmdOp::Del));
+                }
+                if icon_button(ui, ph::COPY, "Duplicate command (Ctrl+D)") {
+                    cmd_ops.push((ci, CmdOp::Dup));
+                }
+            });
+            let mut te = egui::TextEdit::multiline(&mut cmd.text)
+                .id(te_id)
+                .desired_rows(1)
+                .desired_width(ui.available_width())
+                .font(egui::TextStyle::Monospace)
+                .hint_text("shell command");
+            if dimmed {
+                te = te.text_color(DIMMED_TEXT);
             }
-            if ui.button("Delete command").clicked() {
-                cmd_ops.push((ci, CmdOp::Del));
-                ui.close_menu();
+            let te_resp = ui.add(te);
+            if te_resp.has_focus() {
+                *focused_cmd = Some(ci);
             }
+            if te_resp.changed() {
+                mark_dirty = true;
+            }
+            let _ = te_resp.context_menu(|ui| {
+                if ui.button("Duplicate command").clicked() {
+                    cmd_ops.push((ci, CmdOp::Dup));
+                    ui.close_menu();
+                }
+                if ui.button("Delete command").clicked() {
+                    cmd_ops.push((ci, CmdOp::Del));
+                    ui.close_menu();
+                }
+            });
         });
-        if icon_button(ui, ph::COPY, "Duplicate command (Ctrl+D)") {
-            cmd_ops.push((ci, CmdOp::Dup));
-        }
-        if icon_button(ui, ph::ARROW_UP, "Move command up") {
-            cmd_ops.push((ci, CmdOp::Up));
-        }
-        if icon_button(ui, ph::ARROW_DOWN, "Move command down") {
-            cmd_ops.push((ci, CmdOp::Down));
-        }
-        if icon_button(ui, ph::TRASH, "Delete command") {
-            cmd_ops.push((ci, CmdOp::Del));
-        }
     });
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(row_left, inner.response.rect.top()),
+        egui::pos2(row_left + row_width, inner.response.rect.bottom()),
+    );
+    cmd_rows.push((ci, rect));
     mark_dirty
 }
 
@@ -234,8 +395,16 @@ enum Op {
     AddGroup,
     AddAction(String),
     DuplicateAction(String, String),
-    MoveGroup(String, isize),
-    MoveAction(String, String, isize),
+    MoveGroupBefore {
+        gid: String,
+        before_gid: Option<String>,
+    },
+    MoveActionBefore {
+        from_gid: String,
+        aid: String,
+        to_gid: String,
+        before_aid: Option<String>,
+    },
     DeleteGroup(String),
     DeleteAction(String, String),
     Run(String, String),
@@ -245,6 +414,36 @@ enum Op {
 enum Confirm {
     DeleteGroup(String),
     DeleteAction(String, String),
+}
+
+struct RenameState {
+    gid: String,
+    buf: String,
+    focus_pending: bool,
+}
+
+enum UndoKind {
+    Group {
+        index: usize,
+        group: Group,
+    },
+    Action {
+        gid: String,
+        index: usize,
+        action: Action,
+    },
+    Command {
+        gid: String,
+        aid: String,
+        index: usize,
+        command: config::Command,
+    },
+}
+
+struct UndoNotice {
+    message: String,
+    kind: UndoKind,
+    expires: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -267,6 +466,8 @@ struct PullPilotApp {
     confirm: Option<Confirm>,
     position_checked: bool,
     search: String,
+    renaming: Option<RenameState>,
+    undo: Option<UndoNotice>,
 }
 
 impl PullPilotApp {
@@ -300,6 +501,8 @@ impl PullPilotApp {
             confirm: None,
             position_checked: false,
             search: String::new(),
+            renaming: None,
+            undo: None,
         }
     }
 
@@ -412,24 +615,26 @@ impl PullPilotApp {
                     self.mark_dirty();
                 }
             }
-            Op::MoveGroup(gid, delta) => {
-                if let Some(i) = self.config.groups.iter().position(|g| g.id == gid) {
-                    let j = i as isize + delta;
-                    if j >= 0 && (j as usize) < self.config.groups.len() {
-                        self.config.groups.swap(i, j as usize);
-                        self.mark_dirty();
-                    }
+            Op::MoveGroupBefore { gid, before_gid } => {
+                if self.config.move_group_before(&gid, before_gid.as_deref()) {
+                    self.mark_dirty();
                 }
             }
-            Op::MoveAction(gid, aid, delta) => {
-                if let Some(g) = self.config.groups.iter_mut().find(|g| g.id == gid) {
-                    if let Some(i) = g.actions.iter().position(|a| a.id == aid) {
-                        let j = i as isize + delta;
-                        if j >= 0 && (j as usize) < g.actions.len() {
-                            g.actions.swap(i, j as usize);
-                            self.mark_dirty();
-                        }
+            Op::MoveActionBefore { from_gid, aid, to_gid, before_aid } => {
+                let was_selected = self
+                    .selected
+                    .as_ref()
+                    .map(|(g, a)| g == &from_gid && a == &aid)
+                    .unwrap_or(false);
+                if self
+                    .config
+                    .move_action_before(&from_gid, &aid, &to_gid, before_aid.as_deref())
+                {
+                    if was_selected {
+                        self.selected = Some((to_gid, aid));
                     }
+                    self.status = None;
+                    self.mark_dirty();
                 }
             }
             Op::DeleteGroup(gid) => self.confirm = Some(Confirm::DeleteGroup(gid)),
@@ -486,32 +691,126 @@ impl PullPilotApp {
             self.confirm = None;
             match c {
                 Confirm::DeleteGroup(gid) => {
-                    self.config.groups.retain(|g| g.id != gid);
-                    if self.selected.as_ref().map(|(g, _)| g == &gid).unwrap_or(false) {
-                        self.selected = self.first_action_selection();
+                    if self.renaming.as_ref().map(|r| r.gid == gid).unwrap_or(false) {
+                        self.renaming = None;
                     }
-                    self.mark_dirty();
+                    if let Some((index, group)) = self.config.take_group(&gid) {
+                        let name = group.name.clone();
+                        if self.selected.as_ref().map(|(g, _)| g == &gid).unwrap_or(false) {
+                            self.selected = self.first_action_selection();
+                        }
+                        self.set_undo(
+                            format!("Group \"{name}\" deleted"),
+                            UndoKind::Group { index, group },
+                        );
+                        self.mark_dirty();
+                    }
                 }
                 Confirm::DeleteAction(gid, aid) => {
-                    if let Some(g) = self.config.groups.iter_mut().find(|g| g.id == gid) {
-                        g.actions.retain(|a| a.id != aid);
+                    if let Some((index, action)) = self.config.take_action(&gid, &aid) {
+                        let name = action.name.clone();
+                        if self
+                            .selected
+                            .as_ref()
+                            .map(|(g, a)| g == &gid && a == &aid)
+                            .unwrap_or(false)
+                        {
+                            self.selected = self
+                                .config
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .and_then(|g| g.actions.first().map(|a| (gid.clone(), a.id.clone())));
+                        }
+                        self.set_undo(
+                            format!("Action \"{name}\" deleted"),
+                            UndoKind::Action { gid, index, action },
+                        );
+                        self.mark_dirty();
                     }
-                    if self
-                        .selected
-                        .as_ref()
-                        .map(|(g, a)| g == &gid && a == &aid)
-                        .unwrap_or(false)
-                    {
-                        self.selected = self
-                            .config
-                            .groups
-                            .iter()
-                            .find(|g| g.id == gid)
-                            .and_then(|g| g.actions.first().map(|a| (gid.clone(), a.id.clone())));
-                    }
+                }
+            }
+        }
+    }
+
+    fn set_undo(&mut self, message: impl Into<String>, kind: UndoKind) {
+        self.undo = Some(UndoNotice {
+            message: message.into(),
+            kind,
+            expires: Instant::now() + Duration::from_secs(UNDO_NOTICE_SECS),
+        });
+    }
+
+    fn apply_undo(&mut self) {
+        let Some(notice) = self.undo.take() else {
+            return;
+        };
+        match notice.kind {
+            UndoKind::Group { index, group } => {
+                let gid = group.id.clone();
+                let first = group.actions.first().map(|a| a.id.clone());
+                self.config.insert_group(index, group);
+                if let Some(aid) = first {
+                    self.selected = Some((gid, aid));
+                }
+                self.tab = Tab::Actions;
+                self.mark_dirty();
+            }
+            UndoKind::Action { gid, index, action } => {
+                let aid = action.id.clone();
+                if self.config.insert_action(&gid, index, action) {
+                    self.selected = Some((gid, aid));
+                    self.tab = Tab::Actions;
+                    self.status = None;
                     self.mark_dirty();
                 }
             }
+            UndoKind::Command { gid, aid, index, command } => {
+                if let Some(g) = self.config.groups.iter_mut().find(|g| g.id == gid) {
+                    if let Some(a) = g.actions.iter_mut().find(|a| a.id == aid) {
+                        a.insert_command(index, command);
+                        self.selected = Some((gid, aid));
+                        self.tab = Tab::Actions;
+                        self.status = None;
+                        self.mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
+    fn undo_notice(&mut self, ctx: &egui::Context) {
+        let (message, remaining) = match &self.undo {
+            Some(n) if Instant::now() < n.expires => (
+                n.message.clone(),
+                n.expires.saturating_duration_since(Instant::now()),
+            ),
+            Some(_) => {
+                self.undo = None;
+                return;
+            }
+            None => return,
+        };
+        // Repaint when the notice expires so it disappears without another input.
+        ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
+        let mut undo_clicked = false;
+        egui::Area::new(egui::Id::new("pullpilot_undo_notice"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -56.0])
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .stroke(egui::Stroke::new(1.0, ACCENT))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(message);
+                            if ui.button("Undo").clicked() {
+                                undo_clicked = true;
+                            }
+                        });
+                    });
+            });
+        if undo_clicked {
+            self.apply_undo();
         }
     }
 
@@ -520,11 +819,11 @@ impl PullPilotApp {
     fn projects_panel(&mut self, ui: &mut egui::Ui, ops: &mut Vec<Op>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Projects").strong().size(16.0));
+            ui.label(egui::RichText::new("Groups").strong().size(16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button(format!("{} Group", ph::PLUS))
-                    .on_hover_text("Add a new group (project)")
+                    .on_hover_text("Add a new group")
                     .clicked()
                 {
                     ops.push(Op::AddGroup);
@@ -535,6 +834,7 @@ impl PullPilotApp {
         search_row(ui, &mut self.search);
         ui.separator();
         if self.config.groups.is_empty() {
+            self.renaming = None;
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
@@ -545,17 +845,55 @@ impl PullPilotApp {
             return;
         }
         let query = self.search.trim().to_lowercase();
+        let search_trim = self.search.trim().to_string();
         let visible = filter_groups(&self.config.groups, &query);
         let no_matches = !query.is_empty() && visible.iter().all(|v| v.is_none());
         let selected = self.selected.clone();
+        let dnd_enabled = query.is_empty();
         let mut mark_dirty = false;
+        let mut renaming = self.renaming.take();
+        let ctx = ui.ctx().clone();
+
+        // Alt+Up/Down reorders the selected action (crossing group boundaries at
+        // the edges). Leave the keys alone when a text field owns the keyboard.
+        let search_focused = ctx.memory(|m| m.has_focus(egui::Id::new("pullpilot_sidebar_search")));
+        let command_focused = selected
+            .as_ref()
+            .and_then(|(g, a)| self.find_action(g, a))
+            .map(|(_, action)| {
+                action.commands.iter().enumerate().any(|(ci, _)| {
+                    ctx.memory(|m| m.has_focus(egui::Id::new(("pullpilot_cmd_text", ci))))
+                })
+            })
+            .unwrap_or(false);
+        let keys_free = renaming.is_none() && !search_focused && !command_focused;
+        let alt_up = keys_free
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+        let alt_down = keys_free
+            && ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+        let action_step: Option<isize> = if alt_up {
+            Some(-1)
+        } else if alt_down {
+            Some(1)
+        } else {
+            None
+        };
+
+        let mut group_frames: Vec<(String, egui::Rect)> = Vec::new();
+        let mut action_rows: Vec<(String, String, egui::Rect)> = Vec::new();
+        let mut scroll_clip = ui.clip_rect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                scroll_clip = ui.clip_rect();
                 if no_matches {
                     ui.add_space(8.0);
                     ui.label(
-                        egui::RichText::new(format!("No actions match \"{}\".", self.search.trim()))
+                        egui::RichText::new(format!("No actions match \"{search_trim}\"."))
                             .color(MUTED),
                     );
                     return;
@@ -566,27 +904,102 @@ impl PullPilotApp {
                     };
                     let group = &mut self.config.groups[gi];
                     let gid = group.id.clone();
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let header_rect = egui::Rect::from_min_size(
+                            ui.cursor().min,
+                            egui::vec2(
+                                ui.available_width(),
+                                ui.spacing().interact_size.y.max(24.0) + 4.0,
+                            ),
+                        );
+                        let header_hovered = ui.rect_contains_pointer(header_rect);
+                        let is_renaming =
+                            renaming.as_ref().map(|r| r.gid == gid).unwrap_or(false);
                         ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 140.0).max(80.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut group.name)
-                                    .desired_width(w)
-                                    .hint_text("Group name"),
+                            let _ = drag_grip(
+                                ui,
+                                ("pullpilot_group_grip", gid.clone()),
+                                DragGroup { gid: gid.clone() },
+                                dnd_enabled,
+                                "Drag to reorder groups",
                             );
-                            if resp.changed() {
-                                mark_dirty = true;
-                            }
-                            if icon_button(ui, ph::ARROW_UP, "Move group up") {
-                                ops.push(Op::MoveGroup(gid.clone(), -1));
-                            }
-                            if icon_button(ui, ph::ARROW_DOWN, "Move group down") {
-                                ops.push(Op::MoveGroup(gid.clone(), 1));
-                            }
-                            if icon_button(ui, ph::TRASH, "Delete group") {
-                                ops.push(Op::DeleteGroup(gid.clone()));
-                            }
+                            let heading_resp = if is_renaming {
+                                let mut commit = false;
+                                let mut cancel = false;
+                                let heading_resp = {
+                                    let st = renaming.as_mut().unwrap();
+                                    if st.focus_pending {
+                                        ui.memory_mut(|m| {
+                                            m.request_focus(egui::Id::new((
+                                                "pullpilot_group_rename",
+                                                gid.clone(),
+                                            )))
+                                        });
+                                        st.focus_pending = false;
+                                    }
+                                    let width = (ui.available_width() - 40.0).max(80.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut st.buf)
+                                            .id(egui::Id::new(("pullpilot_group_rename", gid.clone())))
+                                            .font(egui::FontId::proportional(16.0))
+                                            .desired_width(width),
+                                    );
+                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        cancel = true;
+                                    } else if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        || resp.lost_focus()
+                                    {
+                                        commit = true;
+                                    }
+                                    resp
+                                };
+                                if cancel {
+                                    renaming = None;
+                                } else if commit {
+                                    let new_name = renaming
+                                        .as_ref()
+                                        .map(|r| r.buf.trim().to_string())
+                                        .unwrap_or_default();
+                                    let new_name = if new_name.is_empty() {
+                                        "Untitled group".to_string()
+                                    } else {
+                                        new_name
+                                    };
+                                    if new_name != group.name {
+                                        group.name = new_name;
+                                        mark_dirty = true;
+                                    }
+                                    renaming = None;
+                                }
+                                heading_resp
+                            } else {
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&group.name).strong().size(16.0),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("Double-click to rename");
+                                if resp.double_clicked() {
+                                    renaming = Some(RenameState {
+                                        gid: gid.clone(),
+                                        buf: group.name.clone(),
+                                        focus_pending: true,
+                                    });
+                                }
+                                resp
+                            };
+                            let show_delete =
+                                header_hovered || heading_resp.has_focus() || is_renaming;
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                with_row_buttons(ui, show_delete, |ui| {
+                                    if icon_button(ui, ph::TRASH, "Delete group") {
+                                        ops.push(Op::DeleteGroup(gid.clone()));
+                                    }
+                                });
+                            });
                         });
                         if group.actions.is_empty() {
                             ui.label(
@@ -607,7 +1020,16 @@ impl PullPilotApp {
                             };
                             let label = truncate_chars(&label, 30);
                             let display = if action.wsl { format!("{label}  ·  WSL") } else { label };
-                            ui.horizontal(|ui| {
+                            let row_left = ui.cursor().left();
+                            let row_width = ui.available_width();
+                            let row = ui.horizontal(|ui| {
+                                let _ = drag_grip(
+                                    ui,
+                                    ("pullpilot_action_grip", gid.clone(), aid.clone()),
+                                    DragAction { from_gid: gid.clone(), aid: aid.clone() },
+                                    dnd_enabled,
+                                    "Drag to reorder or move to another group (Alt+Up/Down)",
+                                );
                                 let resp = ui.add(egui::SelectableLabel::new(is_sel, display));
                                 let resp = resp.on_hover_text("Right-click to duplicate or run");
                                 if resp.clicked() {
@@ -645,27 +1067,68 @@ impl PullPilotApp {
                                         ui.close_menu();
                                     }
                                 });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if icon_button(ui, ph::ARROW_DOWN, "Move action down") {
-                                            ops.push(Op::MoveAction(gid.clone(), aid.clone(), 1));
-                                        }
-                                        if icon_button(ui, ph::ARROW_UP, "Move action up") {
-                                            ops.push(Op::MoveAction(gid.clone(), aid.clone(), -1));
-                                        }
-                                    },
-                                );
                             });
+                            let rect = egui::Rect::from_min_max(
+                                egui::pos2(row_left, row.response.rect.top()),
+                                egui::pos2(row_left + row_width, row.response.rect.bottom()),
+                            );
+                            action_rows.push((gid.clone(), aid.clone(), rect));
                         }
                         ui.add_space(2.0);
                         if ui.button(format!("{} Add action", ph::PLUS)).clicked() {
                             ops.push(Op::AddAction(gid.clone()));
                         }
                     });
+                    group_frames.push((gid.clone(), frame.response.rect));
                     ui.add_space(4.0);
                 }
             });
+
+        // Drag-and-drop reordering: paint where the dragged item will land and
+        // commit the move on release.
+        if dnd_enabled {
+            if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) {
+                if scroll_clip.contains(pointer) {
+                    if let Some(payload) = egui::DragAndDrop::payload::<DragAction>(&ctx) {
+                        if let Some((to_gid, before_aid, y, x0, x1)) =
+                            action_drop_target(pointer, &group_frames, &action_rows)
+                        {
+                            paint_drop_line(&ctx, scroll_clip, x0, x1, y);
+                            if ctx.input(|i| i.pointer.any_released()) {
+                                ops.push(Op::MoveActionBefore {
+                                    from_gid: payload.from_gid.clone(),
+                                    aid: payload.aid.clone(),
+                                    to_gid,
+                                    before_aid,
+                                });
+                            }
+                        }
+                    } else if let Some(payload) = egui::DragAndDrop::payload::<DragGroup>(&ctx) {
+                        if let Some((before_gid, y, x0, x1)) =
+                            group_drop_target(pointer, &group_frames, scroll_clip)
+                        {
+                            paint_drop_line(&ctx, scroll_clip, x0, x1, y);
+                            if ctx.input(|i| i.pointer.any_released()) {
+                                ops.push(Op::MoveGroupBefore {
+                                    gid: payload.gid.clone(),
+                                    before_gid,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(delta) = action_step {
+            if let Some((gid, aid)) = selected.clone() {
+                if let Some(new_sel) = self.config.move_action_step(&gid, &aid, delta) {
+                    self.selected = Some(new_sel);
+                    mark_dirty = true;
+                }
+            }
+        }
+        self.renaming = renaming;
         if mark_dirty {
             self.mark_dirty();
         }
@@ -777,13 +1240,21 @@ impl PullPilotApp {
         let ctrl_d = ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D));
+        let alt_up = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+        let alt_down = ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown));
+        let mut deleted_cmd: Option<(usize, config::Command)> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let list_clip = ui.clip_rect();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Project:").color(MUTED));
+                    ui.label(egui::RichText::new("Group:").color(MUTED));
                     ui.label(egui::RichText::new(&group_name).strong());
                 });
                 ui.add_space(4.0);
@@ -880,7 +1351,7 @@ impl PullPilotApp {
                     ui.label(egui::RichText::new("Local directory").color(MUTED));
                     let mut cwd = action.cwd.clone().unwrap_or_default();
                     let hint = if action.wsl {
-                        "optional, e.g. ~/projects/my-app"
+                        "optional, e.g. ~/repos/my-app"
                     } else {
                         "optional, e.g. C:\\repos\\my-app"
                     };
@@ -934,6 +1405,7 @@ impl PullPilotApp {
                 let plan = runner::display_plan(&action.commands);
                 let mut cmd_ops: Vec<(usize, CmdOp)> = Vec::new();
                 let mut focused_cmd: Option<usize> = None;
+                let mut cmd_rows: Vec<(usize, egui::Rect)> = Vec::new();
                 for item in plan {
                     match item {
                         runner::DisplayItem::Local(ci) => {
@@ -942,8 +1414,11 @@ impl PullPilotApp {
                                 &mut action.commands[ci],
                                 ci,
                                 false,
+                                &gid,
+                                &aid,
                                 &mut cmd_ops,
                                 &mut focused_cmd,
+                                &mut cmd_rows,
                             ) {
                                 mark_dirty = true;
                             }
@@ -972,8 +1447,11 @@ impl PullPilotApp {
                                     &mut action.commands[ssh],
                                     ssh,
                                     false,
+                                    &gid,
+                                    &aid,
                                     &mut cmd_ops,
                                     &mut focused_cmd,
+                                    &mut cmd_rows,
                                 ) {
                                     mark_dirty = true;
                                 }
@@ -984,8 +1462,11 @@ impl PullPilotApp {
                                             &mut action.commands[ci],
                                             ci,
                                             !ssh_on,
+                                            &gid,
+                                            &aid,
                                             &mut cmd_ops,
                                             &mut focused_cmd,
+                                            &mut cmd_rows,
                                         ) {
                                             mark_dirty = true;
                                         }
@@ -1001,23 +1482,50 @@ impl PullPilotApp {
                         cmd_ops.push((ci, CmdOp::Dup));
                     }
                 }
+                if alt_up {
+                    if let Some(ci) = focused_cmd {
+                        cmd_ops.push((ci, CmdOp::Up));
+                    }
+                }
+                if alt_down {
+                    if let Some(ci) = focused_cmd {
+                        cmd_ops.push((ci, CmdOp::Down));
+                    }
+                }
+                // Drag-and-drop reorder within the command list.
+                let dctx = ui.ctx().clone();
+                if let (Some(pointer), Some(payload)) = (
+                    dctx.input(|i| i.pointer.latest_pos()),
+                    egui::DragAndDrop::payload::<DragCommand>(&dctx),
+                ) {
+                    if payload.gid == gid && payload.aid == aid && list_clip.contains(pointer) {
+                        if let Some((before, y, x0, x1)) =
+                            command_drop_target(pointer, &cmd_rows)
+                        {
+                            paint_drop_line(&dctx, list_clip, x0, x1, y);
+                            if dctx.input(|i| i.pointer.any_released()) {
+                                if action.move_command_before(payload.index, before) {
+                                    mark_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (ci, op) in cmd_ops {
                     match op {
                         CmdOp::Del => {
-                            if ci < action.commands.len() {
-                                action.commands.remove(ci);
+                            if let Some(cmd) = action.remove_command(ci) {
+                                deleted_cmd = Some((ci, cmd));
                                 mark_dirty = true;
                             }
                         }
                         CmdOp::Up => {
-                            if ci > 0 && ci < action.commands.len() {
-                                action.commands.swap(ci, ci - 1);
+                            if action.move_command_step(ci, -1) {
                                 mark_dirty = true;
                             }
                         }
                         CmdOp::Down => {
-                            if ci + 1 < action.commands.len() {
-                                action.commands.swap(ci, ci + 1);
+                            if action.move_command_step(ci, 1) {
                                 mark_dirty = true;
                             }
                         }
@@ -1036,6 +1544,18 @@ impl PullPilotApp {
                 ui.add_space(12.0);
             });
 
+        if let Some((index, cmd)) = deleted_cmd {
+            let label = truncate_chars(cmd.text.trim(), 30);
+            let msg = if label.is_empty() {
+                "Command deleted".to_string()
+            } else {
+                format!("Command \"{label}\" deleted")
+            };
+            self.set_undo(
+                msg,
+                UndoKind::Command { gid: gid.clone(), aid: aid.clone(), index, command: cmd },
+            );
+        }
         if mark_dirty {
             self.mark_dirty();
         }
@@ -1296,6 +1816,8 @@ impl eframe::App for PullPilotApp {
             self.apply(op);
         }
 
+        self.undo_notice(ctx);
+
         if self.dirty {
             let due = self
                 .dirty_since
@@ -1428,12 +1950,589 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_d_duplicates_only_the_focused_command() {
+    fn drop_targets_use_row_midpoints() {
+        let frame = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 200.0));
+        let frames = vec![("g1".to_string(), frame)];
+        let rows = vec![
+            (
+                "g1".to_string(),
+                "a1".to_string(),
+                egui::Rect::from_min_max(egui::pos2(10.0, 30.0), egui::pos2(290.0, 50.0)),
+            ),
+            (
+                "g1".to_string(),
+                "a2".to_string(),
+                egui::Rect::from_min_max(egui::pos2(10.0, 56.0), egui::pos2(290.0, 76.0)),
+            ),
+        ];
+        // above the first row's centre -> insert before a1
+        let (gid, before, y, _, _) =
+            action_drop_target(egui::pos2(100.0, 35.0), &frames, &rows).unwrap();
+        assert_eq!(gid, "g1");
+        assert_eq!(before.as_deref(), Some("a1"));
+        assert!(y < 30.0);
+        // between the rows -> insert before a2
+        let (_, before, ..) = action_drop_target(egui::pos2(100.0, 52.0), &frames, &rows).unwrap();
+        assert_eq!(before.as_deref(), Some("a2"));
+        // below the last row -> append
+        let (_, before, ..) = action_drop_target(egui::pos2(100.0, 90.0), &frames, &rows).unwrap();
+        assert_eq!(before, None);
+        // outside any group -> no target
+        assert!(action_drop_target(egui::pos2(400.0, 40.0), &frames, &rows).is_none());
+
+        // group drop target
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 600.0));
+        let (before, ..) = group_drop_target(egui::pos2(100.0, 10.0), &frames, clip).unwrap();
+        assert_eq!(before.as_deref(), Some("g1"));
+        let (before, ..) = group_drop_target(egui::pos2(100.0, 300.0), &frames, clip).unwrap();
+        assert_eq!(before, None);
+        let small_clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(300.0, 100.0));
+        assert!(group_drop_target(egui::pos2(100.0, 300.0), &frames, small_clip).is_none());
+
+        // command drop target
+        let cmd_rows = vec![
+            (0usize, egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(400.0, 30.0))),
+            (1usize, egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(400.0, 60.0))),
+        ];
+        let (before, ..) = command_drop_target(egui::pos2(50.0, 15.0), &cmd_rows).unwrap();
+        assert_eq!(before, Some(0));
+        let (before, ..) = command_drop_target(egui::pos2(50.0, 35.0), &cmd_rows).unwrap();
+        assert_eq!(before, Some(1));
+        let (before, ..) = command_drop_target(egui::pos2(50.0, 70.0), &cmd_rows).unwrap();
+        assert_eq!(before, None);
+        assert!(command_drop_target(egui::pos2(50.0, 70.0), &[]).is_none());
+    }
+
+    #[test]
+    fn hidden_row_buttons_do_not_shift_the_row() {
+        let mut dims = Vec::new();
+        for visible in [true, false] {
+            let ctx = egui::Context::default();
+            let screen =
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+            let mut dim = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let row = ui.horizontal(|ui| {
+                            with_row_buttons(ui, visible, |ui| {
+                                let _ = ui.add(egui::Button::new(ph::COPY).small());
+                                let _ = ui.add(egui::Button::new(ph::TRASH).small());
+                            });
+                        });
+                        dim = Some((row.response.rect.width(), row.response.rect.height()));
+                    });
+                },
+            );
+            dims.push(dim.unwrap());
+        }
+        assert!(dims[0].0 > 0.0);
+        assert!((dims[0].0 - dims[1].0).abs() < 0.01, "{dims:?}");
+        assert!((dims[0].1 - dims[1].1).abs() < 0.01, "{dims:?}");
+    }
+
+    fn test_app() -> PullPilotApp {
+        let config = config::Config::default();
+        let selected = Some((
+            config.groups[0].id.clone(),
+            config.groups[0].actions[0].id.clone(),
+        ));
+        PullPilotApp {
+            config,
+            selected,
+            tab: Tab::Actions,
+            dirty: false,
+            dirty_since: None,
+            status: None,
+            distros: Vec::new(),
+            autostart_on: false,
+            confirm: None,
+            position_checked: true,
+            search: String::new(),
+            renaming: None,
+            undo: None,
+        }
+    }
+
+    #[test]
+    fn undo_restores_deleted_group_action_and_command() {
+        // group
+        let mut app = test_app();
+        let gid = app.config.groups[0].id.clone();
+        let first_action = app.config.groups[0].actions[0].id.clone();
+        let (index, group) = app.config.take_group(&gid).unwrap();
+        app.set_undo("Group deleted", UndoKind::Group { index, group });
+        assert_eq!(app.config.groups.len(), 1);
+        app.apply_undo();
+        assert_eq!(app.config.groups.len(), 2);
+        assert_eq!(app.config.groups[0].id, gid);
+        assert_eq!(app.selected, Some((gid.clone(), first_action)));
+
+        // action
+        let mut app = test_app();
+        let aid = app.config.groups[0].actions[0].id.clone();
+        let (index, action) = app.config.take_action(&gid, &aid).unwrap();
+        app.set_undo("Action deleted", UndoKind::Action { gid: gid.clone(), index, action });
+        assert_eq!(app.config.groups[0].actions.len(), 1);
+        app.apply_undo();
+        assert_eq!(app.config.groups[0].actions.len(), 2);
+        assert_eq!(app.config.groups[0].actions[0].id, aid);
+        assert_eq!(app.selected, Some((gid.clone(), aid.clone())));
+
+        // command
+        let cmd = app.config.groups[0].actions[0].remove_command(0).unwrap();
+        let text = cmd.text.clone();
+        app.set_undo(
+            "Command deleted",
+            UndoKind::Command { gid: gid.clone(), aid: aid.clone(), index: 0, command: cmd },
+        );
+        assert_eq!(app.config.groups[0].actions[0].commands.len(), 1);
+        app.apply_undo();
+        assert_eq!(app.config.groups[0].actions[0].commands.len(), 2);
+        assert_eq!(app.config.groups[0].actions[0].commands[0].text, text);
+        assert_eq!(app.selected, Some((gid, aid)));
+        // a notice without a pending undo is a no-op
+        app.apply_undo();
+    }
+
+    fn headless_ctx() -> egui::Context {
         let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        ctx.set_style(style);
         let mut fonts = egui::FontDefinitions::default();
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
-        ctx.set_visuals(egui::Visuals::dark());
+        ctx
+    }
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_texts(s, out);
+                }
+            }
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                egui::Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            _ => {}
+        }
+    }
+
+    fn output_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            collect_texts(&cs.shape, &mut v);
+        }
+        v
+    }
+
+    fn find_text(
+        out: &egui::FullOutput,
+        pred: impl Fn(&str) -> bool,
+    ) -> Option<egui::Rect> {
+        output_texts(out)
+            .into_iter()
+            .find(|(t, _)| pred(t))
+            .map(|(_, r)| r)
+    }
+
+    fn count_icon(out: &egui::FullOutput, icon: &str) -> usize {
+        output_texts(out)
+            .iter()
+            .filter(|(t, _)| t == icon)
+            .count()
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn command_row_buttons_show_on_hover_without_moving_the_row() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp, pos: egui::Pos2| -> egui::FullOutput {
+            time += 0.05;
+            let events = vec![egui::Event::PointerMoved(pos)];
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.editor_panel(ui, &mut ops);
+                    });
+                    for op in ops {
+                        app.apply(op);
+                    }
+                },
+            )
+        };
+        // Pointer parked away from every row: the command row's buttons are hidden.
+        let hidden = draw(&mut app, egui::pos2(990.0, 690.0));
+        let cmd_rect = find_text(&hidden, |t| t == "git pull --rebase").unwrap();
+        assert_eq!(count_icon(&hidden, ph::COPY), 0);
+        assert_eq!(count_icon(&hidden, ph::TRASH), 0);
+        // Hover the command row: its copy/delete buttons appear at the same row
+        // geometry (the command text does not move).
+        let shown = draw(&mut app, cmd_rect.center());
+        assert_eq!(count_icon(&shown, ph::COPY), 1);
+        assert_eq!(count_icon(&shown, ph::TRASH), 1);
+        let cmd_rect_after = find_text(&shown, |t| t == "git pull --rebase").unwrap();
+        assert!((cmd_rect.min - cmd_rect_after.min).length() < 0.01);
+        assert!((cmd_rect.max - cmd_rect_after.max).length() < 0.01);
+    }
+
+    #[test]
+    fn dragging_an_action_moves_it_to_another_group() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::SidePanel::left("dnd_test_sidebar")
+                        .resizable(true)
+                        .default_width(320.0)
+                        .max_width(520.0)
+                        .show(ctx, |ui| app.projects_panel(ui, &mut ops));
+                    for op in ops {
+                        app.apply(op);
+                    }
+                },
+            )
+        };
+        let base = draw(&mut app, Vec::new());
+        let texts = output_texts(&base);
+        let pull_label = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Pull"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        let server_label = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Server Update"))
+            .map(|(_, r)| *r)
+            .unwrap();
+        let grip = texts
+            .iter()
+            .filter(|(t, _)| t == ph::DOTS_SIX_VERTICAL)
+            .map(|(_, r)| *r)
+            .filter(|r| r.center().x < pull_label.left())
+            .min_by(|a, b| {
+                let da = (a.center().y - pull_label.center().y).abs();
+                let db = (b.center().y - pull_label.center().y).abs();
+                da.partial_cmp(&db).unwrap()
+            })
+            .unwrap();
+        let start = grip.center();
+        let target = egui::pos2(server_label.center().x, server_label.center().y + 4.0);
+        // move to grip, press, drag past the threshold, move to the target, release
+        draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+        draw(&mut app, vec![pointer_button(start, true)]);
+        draw(&mut app, vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 12.0))]);
+        let over = draw(&mut app, vec![egui::Event::PointerMoved(target)]);
+        assert!(
+            matches!(over.platform_output.cursor_icon, egui::CursorIcon::Grabbing)
+                || output_texts(&over).iter().any(|(t, _)| t == ph::DOTS_SIX_VERTICAL),
+            "expected an active drag"
+        );
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(target), pointer_button(target, false)],
+        );
+        // Pull moved from Example group (leaving Restart) to the end of Example server.
+        assert_eq!(app.config.groups[0].actions.len(), 1);
+        assert_eq!(app.config.groups[0].actions[0].name, "Restart");
+        let server_group = &app.config.groups[1];
+        let names: Vec<&str> = server_group.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Server Update", "Pull"]);
+        assert_eq!(
+            app.selected,
+            Some((server_group.id.clone(), "a_example_pull".to_string()))
+        );
+    }
+
+    #[test]
+    fn double_clicking_a_group_heading_renames_it() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::SidePanel::left("rename_test_sidebar")
+                        .resizable(true)
+                        .default_width(320.0)
+                        .max_width(520.0)
+                        .show(ctx, |ui| app.projects_panel(ui, &mut ops));
+                    for op in ops {
+                        app.apply(op);
+                    }
+                },
+            )
+        };
+        let base = draw(&mut app, Vec::new());
+        let heading = find_text(&base, |t| t == "Example group").unwrap();
+        let pos = heading.center();
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        draw(&mut app, vec![pointer_button(pos, true)]);
+        draw(&mut app, vec![pointer_button(pos, false)]);
+        draw(&mut app, vec![pointer_button(pos, true)]);
+        draw(&mut app, vec![pointer_button(pos, false)]);
+        assert!(app.renaming.is_some(), "double-click should start rename");
+        draw(&mut app, Vec::new());
+        draw(&mut app, vec![key_event(egui::Key::A, egui::Modifiers::COMMAND)]);
+        draw(&mut app, vec![egui::Event::Text("Renamed".to_string())]);
+        draw(&mut app, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.renaming.is_none());
+        assert_eq!(app.config.groups[0].name, "Renamed");
+    }
+
+    #[test]
+    fn dragging_a_command_reorders_the_list() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ops = Vec::new();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.editor_panel(ui, &mut ops);
+                    });
+                    for op in ops {
+                        app.apply(op);
+                    }
+                },
+            )
+        };
+        let base = draw(&mut app, Vec::new());
+        let texts = output_texts(&base);
+        let mut grips: Vec<(egui::Rect, f32)> = texts
+            .iter()
+            .filter(|(t, _)| t == ph::DOTS_SIX_VERTICAL)
+            .map(|(_, r)| (*r, r.center().y))
+            .collect();
+        grips.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let start = grips[0].0.center();
+        let second = texts
+            .iter()
+            .find(|(t, _)| t == "git log -1 --oneline")
+            .map(|(_, r)| *r)
+            .unwrap();
+        let target = egui::pos2(second.center().x, second.center().y + 4.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+        draw(&mut app, vec![pointer_button(start, true)]);
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 12.0))],
+        );
+        draw(&mut app, vec![egui::Event::PointerMoved(target)]);
+        draw(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(target),
+                pointer_button(target, false),
+            ],
+        );
+        let cmds = &app.config.groups[0].actions[0].commands;
+        let texts: Vec<&str> = cmds.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["git log -1 --oneline", "git pull --rebase"]);
+    }
+
+    #[test]
+    fn alt_arrows_reorder_focused_command_and_selected_action() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        // Focused command: Alt+Down swaps it with the next command.
+        {
+            let ctx = headless_ctx();
+            let mut app = test_app();
+            let draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let mut ops = Vec::new();
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.editor_panel(ui, &mut ops);
+                        });
+                        for op in ops {
+                            app.apply(op);
+                        }
+                    },
+                );
+            };
+            draw(&mut app, Vec::new());
+            ctx.memory_mut(|m| {
+                m.request_focus(egui::Id::new(("pullpilot_cmd_text", 0usize)));
+            });
+            draw(&mut app, Vec::new());
+            draw(
+                &mut app,
+                vec![key_event(egui::Key::ArrowDown, egui::Modifiers::ALT)],
+            );
+            let cmds = &app.config.groups[0].actions[0].commands;
+            let texts: Vec<&str> = cmds.iter().map(|c| c.text.as_str()).collect();
+            assert_eq!(texts, vec!["git log -1 --oneline", "git pull --rebase"]);
+        }
+        // No text field focused: Alt+Down moves the selected action in the sidebar.
+        {
+            let ctx = headless_ctx();
+            let mut app = test_app();
+            let draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let mut ops = Vec::new();
+                        egui::SidePanel::left("alt_test_sidebar")
+                            .resizable(true)
+                            .default_width(320.0)
+                            .max_width(520.0)
+                            .show(ctx, |ui| app.projects_panel(ui, &mut ops));
+                        for op in ops {
+                            app.apply(op);
+                        }
+                    },
+                );
+            };
+            draw(&mut app, Vec::new());
+            draw(
+                &mut app,
+                vec![key_event(egui::Key::ArrowDown, egui::Modifiers::ALT)],
+            );
+            let names: Vec<&str> = app.config.groups[0]
+                .actions
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["Restart", "Pull"]);
+            assert_eq!(
+                app.selected,
+                Some((
+                    app.config.groups[0].id.clone(),
+                    "a_example_pull".to_string()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn undo_notice_button_restores_the_deleted_action() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let gid = app.config.groups[0].id.clone();
+        let aid = app.config.groups[0].actions[0].id.clone();
+        let (index, action) = app.config.take_action(&gid, &aid).unwrap();
+        let name = action.name.clone();
+        app.set_undo(
+            format!("Action \"{name}\" deleted"),
+            UndoKind::Action { gid, index, action },
+        );
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp, events: Vec<egui::Event>| -> egui::FullOutput {
+            time += 0.05;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.undo_notice(ctx),
+            )
+        };
+        // The first frame of an Area is a sizing pass; the second paints it.
+        draw(&mut app, Vec::new());
+        let out = draw(&mut app, Vec::new());
+        let texts = output_texts(&out);
+        let undo_rect = texts
+            .iter()
+            .find(|(t, _)| t == "Undo")
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no Undo text; got {:?}",
+                    texts.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()
+                )
+            });
+        assert!(find_text(&out, |t| t.contains("deleted")).is_some());
+        let pos = undo_rect.center();
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        draw(&mut app, vec![pointer_button(pos, true)]);
+        draw(&mut app, vec![pointer_button(pos, false)]);
+        assert_eq!(app.config.groups[0].actions.len(), 2);
+        assert_eq!(app.config.groups[0].actions[0].id, aid);
+        assert!(app.undo.is_none());
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_only_the_focused_command() {
+        let ctx = headless_ctx();
         let mut app = PullPilotApp {
             config: config::Config::default(),
             selected: None,
@@ -1446,6 +2545,8 @@ mod tests {
             confirm: None,
             position_checked: true,
             search: String::new(),
+            renaming: None,
+            undo: None,
         };
         app.selected = Some((
             app.config.groups[0].id.clone(),

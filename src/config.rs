@@ -182,6 +182,60 @@ impl Action {
         self.commands.insert(index + 1, copy);
         true
     }
+
+    /// Move the command at `from` so it sits just before the command currently
+    /// at `before` (or at the end when `None`). Returns true when the order changed.
+    pub fn move_command_before(&mut self, from: usize, before: Option<usize>) -> bool {
+        let len = self.commands.len();
+        if from >= len {
+            return false;
+        }
+        if before == Some(from) || before == Some(from + 1) {
+            return false;
+        }
+        if let Some(b) = before {
+            if b > len {
+                return false;
+            }
+        }
+        let cmd = self.commands.remove(from);
+        let mut insert_at = match before {
+            Some(b) if b > from => b - 1,
+            Some(b) => b,
+            None => self.commands.len(),
+        };
+        insert_at = insert_at.min(self.commands.len());
+        self.commands.insert(insert_at, cmd);
+        insert_at != from
+    }
+
+    /// Move a command one position up (`delta = -1`) or down (`+1`).
+    pub fn move_command_step(&mut self, from: usize, delta: isize) -> bool {
+        let len = self.commands.len();
+        if from >= len {
+            return false;
+        }
+        let to = from as isize + delta;
+        if to < 0 || to >= len as isize {
+            return false;
+        }
+        self.commands.swap(from, to as usize);
+        true
+    }
+
+    /// Remove and return the command at `index` (used by undo).
+    pub fn remove_command(&mut self, index: usize) -> Option<Command> {
+        if index < self.commands.len() {
+            Some(self.commands.remove(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn insert_command(&mut self, index: usize, cmd: Command) {
+        let index = index.min(self.commands.len());
+        self.commands.insert(index, cmd);
+    }
 }
 
 /// "Pull" -> "Pull (copy)", "Pull (copy)" -> "Pull (copy 2)",
@@ -244,6 +298,126 @@ impl Config {
         Some((gid.to_string(), new_id))
     }
 
+    /// Move a group so it sits just before `before_gid` (or at the end when
+    /// `None`). Returns true when the order changed.
+    pub fn move_group_before(&mut self, gid: &str, before_gid: Option<&str>) -> bool {
+        let Some(from) = self.groups.iter().position(|g| g.id == gid) else {
+            return false;
+        };
+        if before_gid == Some(gid) {
+            return false;
+        }
+        let group = self.groups.remove(from);
+        let to = match before_gid {
+            Some(b) => self
+                .groups
+                .iter()
+                .position(|g| g.id == b)
+                .unwrap_or(self.groups.len()),
+            None => self.groups.len(),
+        };
+        self.groups.insert(to, group);
+        to != from
+    }
+
+    /// Move an action to another group (or the same group), just before
+    /// `before_aid` or appended when `None`. Returns true when the order changed.
+    pub fn move_action_before(
+        &mut self,
+        from_gid: &str,
+        aid: &str,
+        to_gid: &str,
+        before_aid: Option<&str>,
+    ) -> bool {
+        if from_gid == to_gid && before_aid == Some(aid) {
+            return false;
+        }
+        let Some(sg) = self.groups.iter().position(|g| g.id == from_gid) else {
+            return false;
+        };
+        let Some(fi) = self.groups[sg].actions.iter().position(|a| a.id == aid) else {
+            return false;
+        };
+        let Some(tg) = self.groups.iter().position(|g| g.id == to_gid) else {
+            return false;
+        };
+        let action = self.groups[sg].actions.remove(fi);
+        let insert_at = match before_aid {
+            Some(b) => self.groups[tg]
+                .actions
+                .iter()
+                .position(|a| a.id == b)
+                .unwrap_or(self.groups[tg].actions.len()),
+            None => self.groups[tg].actions.len(),
+        };
+        let insert_at = insert_at.min(self.groups[tg].actions.len());
+        self.groups[tg].actions.insert(insert_at, action);
+        !(sg == tg && insert_at == fi)
+    }
+
+    /// Move an action one step up (`delta = -1`) or down (`+1`). At a group edge
+    /// the action moves into the neighbouring group. Returns the new selection.
+    pub fn move_action_step(
+        &mut self,
+        gid: &str,
+        aid: &str,
+        delta: isize,
+    ) -> Option<(String, String)> {
+        let gi = self.groups.iter().position(|g| g.id == gid)?;
+        let ai = self.groups[gi].actions.iter().position(|a| a.id == aid)?;
+        let to = ai as isize + delta;
+        if to >= 0 && (to as usize) < self.groups[gi].actions.len() {
+            self.groups[gi].actions.swap(ai, to as usize);
+            return Some((gid.to_string(), aid.to_string()));
+        }
+        if delta < 0 {
+            if gi == 0 {
+                return None;
+            }
+            let action = self.groups[gi].actions.remove(ai);
+            let prev = gi - 1;
+            self.groups[prev].actions.push(action);
+            Some((self.groups[prev].id.clone(), aid.to_string()))
+        } else if delta > 0 {
+            if gi + 1 >= self.groups.len() {
+                return None;
+            }
+            let action = self.groups[gi].actions.remove(ai);
+            let next = gi + 1;
+            self.groups[next].actions.insert(0, action);
+            Some((self.groups[next].id.clone(), aid.to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Remove a group and return its index together with the group (for undo).
+    pub fn take_group(&mut self, gid: &str) -> Option<(usize, Group)> {
+        let i = self.groups.iter().position(|g| g.id == gid)?;
+        Some((i, self.groups.remove(i)))
+    }
+
+    pub fn insert_group(&mut self, index: usize, group: Group) {
+        let index = index.min(self.groups.len());
+        self.groups.insert(index, group);
+    }
+
+    /// Remove an action and return its index together with the action (for undo).
+    pub fn take_action(&mut self, gid: &str, aid: &str) -> Option<(usize, Action)> {
+        let g = self.groups.iter_mut().find(|g| g.id == gid)?;
+        let i = g.actions.iter().position(|a| a.id == aid)?;
+        Some((i, g.actions.remove(i)))
+    }
+
+    pub fn insert_action(&mut self, gid: &str, index: usize, action: Action) -> bool {
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) else {
+            return false;
+        };
+        let index = index.min(g.actions.len());
+        g.actions.insert(index, action);
+        true
+    }
+
     /// Repair anything that would break the tray menu or the runner: missing /
     /// duplicate ids, empty names, zero values.
     pub fn normalize(&mut self) {
@@ -287,7 +461,7 @@ pub fn seed_groups() -> Vec<Group> {
     vec![
         Group {
             id: "g_example".to_string(),
-            name: "Example project".to_string(),
+            name: "Example group".to_string(),
             actions: vec![
                 Action {
                     id: "a_example_pull".to_string(),
@@ -394,7 +568,7 @@ mod tests {
         assert_eq!(c.groups.len(), 2);
         assert_eq!(c.settings.wt_window_mode, WtWindowMode::New);
         assert_eq!(c.settings.default_wsl_distro, "Ubuntu");
-        assert!(c.groups.iter().any(|g| g.name == "Example project"));
+        assert!(c.groups.iter().any(|g| g.name == "Example group"));
         let names: Vec<&str> = c.groups[0].actions.iter().map(|a| a.name.as_str()).collect();
         assert!(names.contains(&"Pull"));
         assert!(names.contains(&"Restart"));
@@ -533,5 +707,151 @@ mod tests {
         c.normalize();
         assert_ne!(c.groups[0].id, c.groups[1].id);
         assert_eq!(c.groups[0].actions[0].name, "Untitled action");
+    }
+
+    #[test]
+    fn move_command_before_and_step() {
+        let mut a = Action::new("Deploy");
+        for t in ["a", "b", "c"] {
+            a.commands.push(t.into());
+        }
+        let texts = |a: &Action| a.commands.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        // already in place: no change
+        assert!(!a.move_command_before(0, Some(0)));
+        assert!(!a.move_command_before(0, Some(1)));
+        assert!(!a.move_command_before(2, None));
+        assert_eq!(texts(&a), ["a", "b", "c"]);
+        // a before c
+        assert!(a.move_command_before(0, Some(2)));
+        assert_eq!(texts(&a), ["b", "a", "c"]);
+        // c before b
+        assert!(a.move_command_before(2, Some(0)));
+        assert_eq!(texts(&a), ["c", "b", "a"]);
+        // append to end
+        assert!(a.move_command_before(0, None));
+        assert_eq!(texts(&a), ["b", "a", "c"]);
+        // step swaps, refuses at edges
+        assert!(a.move_command_step(0, 1));
+        assert_eq!(texts(&a), ["a", "b", "c"]);
+        assert!(!a.move_command_step(0, -1));
+        assert!(!a.move_command_step(2, 1));
+        assert!(a.move_command_step(2, -1));
+        assert_eq!(texts(&a), ["a", "c", "b"]);
+        // out of range is ignored
+        assert!(!a.move_command_before(9, None));
+    }
+
+    #[test]
+    fn move_action_within_and_between_groups() {
+        let mut c = Config::default();
+        let g0 = c.groups[0].id.clone();
+        let g1 = c.groups[1].id.clone();
+        let pull = c.groups[0].actions[0].id.clone();
+        let restart = c.groups[0].actions[1].id.clone();
+        let server = c.groups[1].actions[0].id.clone();
+
+        // within a group: Pull before Restart is already the case; Restart before Pull moves it
+        assert!(!c.move_action_before(&g0, &pull, &g0, Some(&restart)));
+        assert!(c.move_action_before(&g0, &restart, &g0, Some(&pull)));
+        assert_eq!(
+            c.groups[0]
+                .actions
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![restart.as_str(), pull.as_str()]
+        );
+        // between groups: Pull goes before Server Update in group 1
+        assert!(c.move_action_before(&g0, &pull, &g1, Some(&server)));
+        assert_eq!(c.groups[0].actions.len(), 1);
+        assert_eq!(c.groups[0].actions[0].id, restart);
+        assert_eq!(
+            c.groups[1]
+                .actions
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![pull.as_str(), server.as_str()]
+        );
+        // append to an empty-ish target: Restart after Pull
+        assert!(c.move_action_before(&g0, &restart, &g1, None));
+        assert!(c.groups[0].actions.is_empty());
+        assert_eq!(c.groups[1].actions.last().unwrap().id, restart);
+        // unknown ids are ignored
+        assert!(!c.move_action_before(&g0, "missing", &g1, None));
+        assert!(!c.move_action_before(&g1, &pull, "missing-group", None));
+    }
+
+    #[test]
+    fn move_action_step_crosses_group_boundary() {
+        let mut c = Config::default();
+        let g0 = c.groups[0].id.clone();
+        let g1 = c.groups[1].id.clone();
+        let pull = c.groups[0].actions[0].id.clone();
+        let restart = c.groups[0].actions[1].id.clone();
+        let server = c.groups[1].actions[0].id.clone();
+        // first action up: no previous group -> no move
+        assert_eq!(c.move_action_step(&g0, &pull, -1), None);
+        // second action down: at end of group 0 -> moves to top of group 1
+        let sel = c.move_action_step(&g0, &restart, 1).unwrap();
+        assert_eq!(sel, (g1.clone(), restart.clone()));
+        assert_eq!(c.groups[0].actions.len(), 1);
+        assert_eq!(c.groups[1].actions[0].id, restart);
+        assert_eq!(c.groups[1].actions[1].id, server);
+        // and back up to the end of group 0
+        let sel = c.move_action_step(&g1, &restart, -1).unwrap();
+        assert_eq!(sel, (g0.clone(), restart.clone()));
+        assert_eq!(c.groups[0].actions[1].id, restart);
+        // last action in last group down: no move
+        assert_eq!(c.move_action_step(&g1, &server, 1), None);
+    }
+
+    #[test]
+    fn move_group_before_reorders_and_ignores_noops() {
+        let mut c = Config::default();
+        let g0 = c.groups[0].id.clone();
+        let g1 = c.groups[1].id.clone();
+        assert!(!c.move_group_before(&g0, Some(&g0)));
+        assert!(!c.move_group_before(&g0, Some(&g1)));
+        assert!(c.move_group_before(&g1, Some(&g0)));
+        assert_eq!(c.groups[0].id, g1);
+        assert_eq!(c.groups[1].id, g0);
+        assert!(c.move_group_before(&g1, None));
+        assert_eq!(c.groups[1].id, g1);
+        assert!(!c.move_group_before("missing", None));
+    }
+
+    #[test]
+    fn take_and_insert_restore_deleted_items() {
+        let mut c = Config::default();
+        let g0 = c.groups[0].id.clone();
+        let aid = c.groups[0].actions[0].id.clone();
+        // action undo restores position and content
+        let (index, action) = c.take_action(&g0, &aid).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(c.groups[0].actions.len(), 1);
+        assert!(c.insert_action(&g0, index, action));
+        assert_eq!(c.groups[0].actions[0].id, aid);
+        assert!(!c.insert_action("missing", 0, Action::new("x")));
+        // group undo restores position and content
+        let (index, group) = c.take_group(&g1()).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(c.groups.len(), 1);
+        c.insert_group(index, group);
+        assert_eq!(c.groups.len(), 2);
+        assert_eq!(c.groups[1].id, g1());
+        // command undo
+        let mut a = Action::new("A");
+        a.commands.push("one".into());
+        a.commands.push("two".into());
+        let removed = a.remove_command(1).unwrap();
+        assert_eq!(removed.text, "two");
+        a.insert_command(1, removed);
+        assert_eq!(a.commands[1].text, "two");
+        assert!(a.remove_command(5).is_none());
+    }
+
+    fn g1() -> String {
+        "g_server".to_string()
     }
 }

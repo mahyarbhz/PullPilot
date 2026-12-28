@@ -4,9 +4,9 @@ A tiny Windows tray app that runs your pull / restart / server-update routines i
 
 - Lives in the system tray (Windows 11 keeps new icons in the hidden-icons chevron; drag it to the taskbar if you prefer it visible) and starts with Windows.
 - Right-click the tray icon to **open the editor**, **run an action directly** (one submenu per group), toggle **Start with Windows**, or **Quit**.
-- **Groups (projects) → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
+- **Groups → actions → commands.** An action runs its commands strictly one after another, checking the exit code after each line.
 - Commands are plain shell lines: **PowerShell** for local actions, **bash** for actions with the **Run in WSL** toggle (wrapped with an editable WSL command template), and SSH works like any other command because it runs in a real terminal. A bare `ssh host` line with more commands below it runs those commands on the remote host in one session; disabling the `ssh` line skips that whole block.
-- Shipped example actions: Example project → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
+- Shipped example actions: Example group → *Pull*, *Restart* (WSL) and Example server → *Server Update* (SSH).
 
 ## Memory footprint
 
@@ -59,8 +59,9 @@ Silent install for scripting: `PullPilot-Setup-0.1.0.exe /VERYSILENT /SUPPRESSMS
   - **Start with Windows** (checkmark reflects the real registry state)
   - **Quit PullPilot** (closes the editor window if open and removes the tray icon)
 - **Editor → Actions**:
-  - left: search box (filters groups and actions by group name, action name or command text); groups with inline rename, reorder and delete (with confirmation); each group lists its actions with reorder, right-click menu (**Duplicate action**, **Run action**) and **Add action**
-  - right: action name, **Duplicate action** (copies the action, its commands and settings, named `<name> (copy)`) and **Delete action** (with confirmation), **Run in WSL** (+ optional distro override), local directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list — each row has a checkbox to skip that command without deleting it, a duplicate button (also **Ctrl+D** while the command's text box is focused) and a right-click menu (**Duplicate command**, **Delete command**), reorder/delete buttons; all icon buttons use the same Phosphor icon set and have tooltips. Local commands are unframed; each SSH block is shown in a framed group with an **On: host (SSH)** header, its ssh line and the commands that run on that host. Disabled commands are dimmed more strongly, and disabling an ssh line also dims the whole block below it — and **▶ Run action**
+  - left: search box (filters groups and actions by group name, action name or command text); groups are shown as headings (double-click a heading to rename it), with drag handles to reorder groups and delete (on hover, with confirmation); each group lists its actions with drag handles (drag an action to reorder it or move it to another group, or **Alt+Up/Down** on the selected action), right-click menu (**Duplicate action**, **Run action**) and **Add action**
+  - right: action name, **Duplicate action** (copies the action, its commands and settings, named `<name> (copy)`) and **Delete action** (with confirmation), **Run in WSL** (+ optional distro override), local directory, **Stop on first error**, **Keep terminal tab open when done**, ordered commands list — each row has a checkbox to skip that command without deleting it, a drag handle to reorder it (or **Alt+Up/Down** while its text box is focused), a duplicate button (also **Ctrl+D** while the command's text box is focused) and a right-click menu (**Duplicate command**, **Delete command**), plus duplicate/delete row buttons that appear on hover or keyboard focus without shifting the layout; all icon buttons use the same Phosphor icon set and have tooltips. Local commands are unframed; each SSH block is shown in a framed group with an **On: host (SSH)** header, its ssh line and the commands that run on that host. Disabled commands are dimmed more strongly, and disabling an ssh line also dims the whole block below it — and **▶ Run action**
+  - deleting a group, action or command shows an **Undo** notice for a few seconds; clicking **Undo** restores the deleted item in place
   - changes are saved automatically (`%APPDATA%\PullPilot\config.json`)
 - **Editor → Settings**:
   - **Startup**: Start PullPilot when I sign in (HKCU Run key)
@@ -101,7 +102,7 @@ Notes:
   "groups": [
     {
       "id": "g_example",
-      "name": "Example project",
+      "name": "Example group",
       "actions": [
         {
           "id": "a_example_pull",
@@ -160,7 +161,7 @@ scripts/package.ps1                cargo build --release + ISCC -> dist\
 
 ## Tests
 
-`cargo test` → 48 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action; disabled `ssh` lines skip their blocks in both generators and in a real bash run; `exit` closes a block so later lines run normally (and a disabled `exit` does not); and the editor's SSH-block display plan maps local rows and framed blocks (including multiple blocks separated by `exit`) to the right command indices. A headless egui test checks that Ctrl+D duplicates only the focused command's row, and config tests cover command duplication and the `<name> (copy)` naming. (The bash tests skip themselves if no `bash` is on PATH.)
+`cargo test` → 62 tests. Besides unit tests for config, script generation/quoting, SSH block detection, WSL template parsing and `wt` argv they actually execute generated scripts: the PowerShell and bash tests run a step that fails and assert that the next step never ran, the exit code is preserved and ordering/labels are correct; a fake `ssh` shell function checks that the lines after a bare `ssh host` are passed to ssh as the remote script and that ssh's exit code stops the action; disabled `ssh` lines skip their blocks in both generators and in a real bash run; `exit` closes a block so later lines run normally (and a disabled `exit` does not); and the editor's SSH-block display plan maps local rows and framed blocks (including multiple blocks separated by `exit`) to the right command indices. Headless egui tests check Ctrl+D duplication, hover-only row buttons (same layout when hidden/shown), drag-and-drop of actions between groups and commands within an action, Alt+Up/Down keyboard reordering, double-click group rename and the Undo notice button; config tests cover command duplication, drag-and-drop/Alt+arrow move helpers, deletion undo snapshots and the `<name> (copy)` naming. (The bash tests skip themselves if no `bash` is on PATH.)
 
 ## Verified behaviour
 

@@ -32,6 +32,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The seeded example group is now generic (`Example project` / `g_example`, working directory `~/example-project`) instead of a project-specific name, so a first-run config makes sense for any user.
 
 ### Fixed
+- Drag grips in the sidebar and command list now show the open-hand cursor on hover and the closed grabbing-hand cursor while dragging, and they no longer start text selection when dragging across rows.
 - `scripts\package.ps1` no longer relies on the scoop `ISCC.exe` shim (which can fail with "Could not create process" when launched from the app's terminal): it prefers the real `scoop\apps\inno-setup\current\ISCC.exe` (using `USERPROFILE`, `HOME` or `HOMEDRIVE`/`HOMEPATH`) and resolves any scoop shim it finds to its `.shim` target before running it, keeping the standard Inno Setup install paths as fallbacks.
 - Disabling a bare `ssh host` line now skips its entire block: the lines below it are no longer emitted as local commands in either the PowerShell or the bash script (previously they ran locally after the ssh line was filtered out). Covered by generator tests in both shells plus a real bash execution test.
 - The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears: the button and field are laid out right-to-left in one row so the field takes the exact remaining width (panel capped at 520 px). Added a headless egui test asserting the panel width stays stable while the search text changes.

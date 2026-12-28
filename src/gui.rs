@@ -186,6 +186,7 @@ fn drag_grip<Payload: Send + Sync + 'static>(
         .push_id(id_salt, |ui| {
             ui.add(
                 egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(theme::MUTED))
+                    .selectable(false)
                     .sense(egui::Sense::drag()),
             )
         })
@@ -195,7 +196,15 @@ fn drag_grip<Payload: Send + Sync + 'static>(
     } else {
         let _ = payload;
     }
-    resp.on_hover_text(tooltip)
+    let resp = resp.on_hover_text(tooltip);
+    if enabled {
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
+    resp
 }
 
 /// Where dropping a dragged action would insert: target group, action to insert
@@ -978,6 +987,7 @@ impl PullPilotApp {
                                         egui::Label::new(
                                             egui::RichText::new(&group.name).strong().size(16.0),
                                         )
+                                        .selectable(false)
                                         .sense(egui::Sense::click()),
                                     )
                                     .on_hover_text("Double-click to rename");
@@ -2301,14 +2311,14 @@ mod tests {
         let start = grip.center();
         let target = egui::pos2(server_label.center().x, server_label.center().y + 4.0);
         // move to grip, press, drag past the threshold, move to the target, release
-        draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+        let hover = draw(&mut app, vec![egui::Event::PointerMoved(start)]);
+        assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::Grab);
         draw(&mut app, vec![pointer_button(start, true)]);
         draw(&mut app, vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 12.0))]);
         let over = draw(&mut app, vec![egui::Event::PointerMoved(target)]);
         assert!(
-            matches!(over.platform_output.cursor_icon, egui::CursorIcon::Grabbing)
-                || output_texts(&over).iter().any(|(t, _)| t == ph::DOTS_SIX_VERTICAL),
-            "expected an active drag"
+            matches!(over.platform_output.cursor_icon, egui::CursorIcon::Grabbing),
+            "expected a grabbing cursor during the drag"
         );
         draw(
             &mut app,

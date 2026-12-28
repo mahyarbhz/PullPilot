@@ -236,6 +236,71 @@ impl Action {
         let index = index.min(self.commands.len());
         self.commands.insert(index, cmd);
     }
+
+    /// Pressing Enter in a command row: drop the selected range (`start..end`
+    /// in chars) and move everything after the caret into a new command row
+    /// inserted right below, keeping the enabled state. Returns the new row
+    /// index (where the caret should go, at offset 0).
+    pub fn split_command_at(&mut self, index: usize, start: usize, end: usize) -> Option<usize> {
+        if index >= self.commands.len() {
+            return None;
+        }
+        let enabled = self.commands[index].enabled;
+        let chars: Vec<char> = self.commands[index].text.chars().collect();
+        let start = start.min(chars.len());
+        let end = end.clamp(start, chars.len());
+        let prefix: String = chars[..start].iter().collect();
+        let suffix: String = chars[end..].iter().collect();
+        self.commands[index].text = prefix;
+        self.commands.insert(index + 1, Command { text: suffix, enabled });
+        Some(index + 1)
+    }
+
+    /// Pasting into a command row: replace the selected char range with `text`
+    /// and spread the result over one command row per line (the first line
+    /// stays in `index`, each following line becomes a new row below it,
+    /// inheriting the enabled state). A trailing line break in the pasted text
+    /// only terminates the last line. Returns `(row, char_offset)` for the
+    /// caret at the end of the pasted text.
+    pub fn paste_command_lines(
+        &mut self,
+        index: usize,
+        start: usize,
+        end: usize,
+        text: &str,
+    ) -> Option<(usize, usize)> {
+        if index >= self.commands.len() {
+            return None;
+        }
+        let enabled = self.commands[index].enabled;
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let paste = normalized.strip_suffix('\n').unwrap_or(&normalized);
+        let chars: Vec<char> = self.commands[index].text.chars().collect();
+        let start = start.min(chars.len());
+        let end = end.clamp(start, chars.len());
+        let prefix: String = chars[..start].iter().collect();
+        let suffix: String = chars[end..].iter().collect();
+        let combined = format!("{prefix}{paste}{suffix}");
+        let caret = start + paste.chars().count();
+        let lines: Vec<&str> = combined.split('\n').collect();
+        // Find which line and column the caret lands on after pasting.
+        let mut row = 0;
+        let mut offset = caret;
+        for (i, line) in lines.iter().enumerate() {
+            let len = line.chars().count();
+            if offset <= len {
+                row = i;
+                break;
+            }
+            offset -= len + 1;
+            row = i + 1;
+        }
+        self.commands[index].text = lines[0].to_string();
+        for (i, line) in lines.iter().enumerate().skip(1) {
+            self.commands.insert(index + i, Command { text: (*line).to_string(), enabled });
+        }
+        Some((index + row, offset))
+    }
 }
 
 /// "Pull" -> "Pull (copy)", "Pull (copy)" -> "Pull (copy 2)",
@@ -679,6 +744,61 @@ mod tests {
         assert!(!a.commands[3].enabled);
         assert!(!a.duplicate_command(4));
         assert_eq!(a.commands.len(), 4);
+    }
+
+    #[test]
+    fn enter_splits_command_at_caret_and_keeps_enabled() {
+        let mut a = Action::new("Deploy");
+        a.commands.push(Command { text: "git pull --rebase".into(), enabled: true });
+        a.commands.push(Command { text: "skipped".into(), enabled: false });
+        // Pressing Enter after "git " moves the rest into a new row below.
+        assert_eq!(a.split_command_at(0, 4, 4), Some(1));
+        assert_eq!(a.commands.len(), 3);
+        assert_eq!(a.commands[0].text, "git ");
+        assert_eq!(a.commands[1].text, "pull --rebase");
+        assert!(a.commands[1].enabled);
+        assert_eq!(a.commands[2].text, "skipped");
+        // Enter at the end adds an empty row below (disabled row keeps state).
+        assert_eq!(a.split_command_at(2, 7, 7), Some(3));
+        assert_eq!(a.commands[3].text, "");
+        assert!(!a.commands[3].enabled);
+        // A selection is dropped before splitting.
+        assert_eq!(a.split_command_at(1, 0, 4), Some(2));
+        assert_eq!(a.commands[1].text, "");
+        assert_eq!(a.commands[2].text, " --rebase");
+        assert_eq!(a.split_command_at(99, 0, 0), None);
+    }
+
+    #[test]
+    fn multi_line_paste_creates_one_command_per_line() {
+        let mut a = Action::new("Deploy");
+        a.commands.push(Command { text: String::new(), enabled: true });
+        a.commands.push(Command { text: "tail".into(), enabled: false });
+        // CRLF input, an empty middle line and one trailing newline terminator.
+        let pos = a.paste_command_lines(0, 0, 0, "echo a\r\n\r\necho c\n").unwrap();
+        assert_eq!(a.commands.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), [
+            "echo a",
+            "",
+            "echo c",
+            "tail"
+        ]);
+        assert!(a.commands[2].enabled);
+        assert!(!a.commands[3].enabled);
+        // Caret lands at the end of the last pasted line.
+        assert_eq!(pos, (2, 6));
+        // Inserting in the middle of existing text splits around the caret.
+        let mut b = Action::new("Deploy");
+        b.commands.push(Command { text: "ab".into(), enabled: true });
+        let pos = b.paste_command_lines(0, 1, 1, "x\nyz").unwrap();
+        assert_eq!(b.commands.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["ax", "yzb"]);
+        assert_eq!(pos, (1, 2));
+        // Pasting over a selection replaces it.
+        let mut c = Action::new("Deploy");
+        c.commands.push(Command { text: "old text".into(), enabled: true });
+        let pos = c.paste_command_lines(0, 0, 8, "one\ntwo").unwrap();
+        assert_eq!(c.commands.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(pos, (1, 3));
+        assert_eq!(c.paste_command_lines(9, 0, 0, "x"), None);
     }
 
     #[test]

@@ -255,12 +255,13 @@ fn drag_grip<Payload: Send + Sync + 'static>(
     id_salt: impl std::hash::Hash,
     payload: Payload,
     enabled: bool,
+    color: egui::Color32,
     tooltip: &str,
 ) -> egui::Response {
     let resp = ui
         .push_id(id_salt, |ui| {
             ui.add(
-                egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(theme::MUTED))
+                egui::Label::new(egui::RichText::new(ph::DOTS_SIX_VERTICAL).color(color))
                     .selectable(false)
                     .sense(egui::Sense::drag()),
             )
@@ -280,6 +281,170 @@ fn drag_grip<Payload: Send + Sync + 'static>(
         }
     }
     resp
+}
+
+/// Height of one editor row. Rows allocate this height up front so labels,
+/// checkboxes, buttons and text fields share one vertical centre line.
+const ROW_HEIGHT: f32 = 26.0;
+/// Width of the label column in the expanded action options.
+const OPTION_LABEL_WIDTH: f32 = 150.0;
+
+/// One editor row of fixed height with everything vertically centred.
+fn fixed_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ROW_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let out = add(ui);
+            ui.set_min_height(ROW_HEIGHT);
+            out
+        },
+    )
+    .inner
+}
+
+/// Left-aligned label for the fixed label column of the expanded action
+/// options, vertically centred in its row.
+fn option_label(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(OPTION_LABEL_WIDTH, ui.spacing().interact_size.y),
+        egui::Sense::hover(),
+    );
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        theme::MUTED,
+    );
+    let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, theme::MUTED);
+}
+
+/// One-line summary of the collapsed action options.
+fn action_options_summary(action: &Action, default_distro: &str) -> String {
+    let shell = if action.wsl {
+        match action
+            .wsl_distro
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            Some(d) => format!("WSL ({d})"),
+            None => format!("WSL (default distro: {default_distro})"),
+        }
+    } else {
+        "Local (PowerShell)".to_string()
+    };
+    let dir = action
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .unwrap_or("default directory");
+    format!(
+        "{} · {} · {} · {}",
+        shell,
+        dir,
+        if action.stop_on_error {
+            "stop on error"
+        } else {
+            "continue on error"
+        },
+        if action.keep_open {
+            "keep tab open"
+        } else {
+            "close tab when done"
+        },
+    )
+}
+
+/// Dim every widget of a disabled command row.
+fn dim_row(ui: &mut egui::Ui) {
+    ui.visuals_mut().override_text_color = Some(theme::DIMMED_TEXT);
+    let widgets = &mut ui.style_mut().visuals.widgets;
+    for w in [
+        &mut widgets.noninteractive,
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        w.fg_stroke.color = theme::DIMMED_TEXT;
+    }
+}
+
+/// Index of the command field that currently owns keyboard focus, if any.
+fn focused_command_index(ctx: &egui::Context, len: usize) -> Option<usize> {
+    let focused = ctx.memory(|m| m.focused())?;
+    (0..len).find(|ci| egui::Id::new(("pullpilot_cmd_text", *ci)) == focused)
+}
+
+/// Focus a command field and put the caret at `char_index`.
+fn focus_command_field(ctx: &egui::Context, ci: usize, char_index: usize) {
+    let id = egui::Id::new(("pullpilot_cmd_text", ci));
+    let mut state = egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(
+            char_index,
+        ))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Handle Enter and multi-line paste in the focused command field before the
+/// `TextEdit` sees them: Enter adds a row below the caret, and pasting text
+/// with line breaks creates one row per line. Returns whether the commands
+/// changed and the row/caret that should receive focus.
+fn handle_command_field_edits(
+    ui: &egui::Ui,
+    action: &mut Action,
+    ci: usize,
+) -> (bool, Option<(usize, usize)>) {
+    let ctx = ui.ctx().clone();
+    let te_id = egui::Id::new(("pullpilot_cmd_text", ci));
+    let text_len = action.commands[ci].text.chars().count();
+    let (start, end) = match egui::widgets::text_edit::TextEditState::load(&ctx, te_id)
+        .and_then(|st| st.cursor.char_range())
+    {
+        Some(range) => {
+            let a = range.primary.index.min(text_len);
+            let b = range.secondary.index.min(text_len);
+            (a.min(b), a.max(b))
+        }
+        None => (text_len, text_len),
+    };
+    let enter = ctx.input(|i| {
+        i.events.iter().position(|e| {
+            matches!(
+                e,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if modifiers.matches_logically(egui::Modifiers::NONE)
+            )
+        })
+    });
+    if let Some(idx) = enter {
+        ctx.input_mut(|i| {
+            i.events.remove(idx);
+        });
+        if let Some(new_ci) = action.split_command_at(ci, start, end) {
+            return (true, Some((new_ci, 0)));
+        }
+    }
+    let paste = ctx.input(|i| {
+        i.events
+            .iter()
+            .position(|e| matches!(e, egui::Event::Paste(text) if text.contains('\n') || text.contains('\r')))
+    });
+    if let Some(idx) = paste {
+        let pasted = ctx.input_mut(|i| match i.events.remove(idx) {
+            egui::Event::Paste(text) => text,
+            _ => String::new(),
+        });
+        let pos = action.paste_command_lines(ci, start, end, &pasted);
+        return (true, pos);
+    }
+    (false, None)
 }
 
 /// Where dropping a dragged action would insert: target group, action to insert
@@ -377,87 +542,94 @@ fn command_row(
     let mut mark_dirty = false;
     let dimmed = inherited_dim || !cmd.enabled;
     let row_left = ui.cursor().left();
+    let row_top = ui.cursor().top();
     let row_width = ui.available_width();
     let row_rect = egui::Rect::from_min_size(
-        ui.cursor().min,
-        egui::vec2(row_width, ui.spacing().interact_size.y.max(24.0) + 8.0),
+        egui::pos2(row_left, row_top),
+        egui::vec2(row_width, ROW_HEIGHT),
     );
     let row_hovered = ui.rect_contains_pointer(row_rect);
     let te_id = egui::Id::new(("pullpilot_cmd_text", ci));
     let row_focused = ui.memory(|m| m.has_focus(te_id));
     let show_buttons = row_hovered || row_focused;
-    let inner = ui.horizontal(|ui| {
-        drag_grip(
-            ui,
-            ("pullpilot_cmd_grip", ci),
-            DragCommand { gid: gid.to_string(), aid: aid.to_string(), index: ci },
-            true,
-            "Drag to reorder commands",
-        );
-        let checkbox = ui
-            .add(egui::Checkbox::without_text(&mut cmd.enabled))
-            .on_hover_text(if inherited_dim && cmd.enabled {
-                "Skipped because the ssh line above it is disabled"
-            } else {
-                "Run this command (unchecked = skipped when the action runs)"
-            });
-        if checkbox.changed() {
-            mark_dirty = true;
-        }
-        let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
-            .monospace()
-            .color(if dimmed { theme::DIMMED_NUM } else { theme::MUTED });
-        ui.add_sized([28.0, 24.0], egui::Label::new(num_label))
-            .context_menu(|ui| {
-                if ui.button("Duplicate command").clicked() {
-                    cmd_ops.push((ci, CmdOp::Dup));
-                    ui.close_menu();
-                }
-                if ui.button("Delete command").clicked() {
-                    cmd_ops.push((ci, CmdOp::Del));
-                    ui.close_menu();
-                }
-            });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            with_row_buttons(ui, show_buttons, |ui| {
-                if icon_button(ui, ph::TRASH, "Delete command") {
-                    cmd_ops.push((ci, CmdOp::Del));
-                }
-                if icon_button(ui, ph::COPY, "Duplicate command (Ctrl+D)") {
-                    cmd_ops.push((ci, CmdOp::Dup));
-                }
-            });
-            let mut te = egui::TextEdit::multiline(&mut cmd.text)
-                .id(te_id)
-                .desired_rows(1)
-                .desired_width(ui.available_width())
-                .font(egui::TextStyle::Monospace)
-                .hint_text("shell command");
+    fixed_row(ui, |ui| {
+        ui.scope(|ui| {
             if dimmed {
-                te = te.text_color(theme::DIMMED_TEXT);
+                dim_row(ui);
             }
-            let te_resp = ui.add(te);
-            if te_resp.has_focus() {
-                *focused_cmd = Some(ci);
-            }
-            if te_resp.changed() {
+            drag_grip(
+                ui,
+                ("pullpilot_cmd_grip", ci),
+                DragCommand { gid: gid.to_string(), aid: aid.to_string(), index: ci },
+                true,
+                if dimmed { theme::DIMMED_TEXT } else { theme::MUTED },
+                "Drag to reorder commands",
+            );
+            let checkbox = ui
+                .add(egui::Checkbox::without_text(&mut cmd.enabled))
+                .on_hover_text(if inherited_dim && cmd.enabled {
+                    "Skipped because the ssh line above it is disabled"
+                } else {
+                    "Run this command (unchecked = skipped when the action runs)"
+                });
+            if checkbox.changed() {
                 mark_dirty = true;
             }
-            let _ = te_resp.context_menu(|ui| {
-                if ui.button("Duplicate command").clicked() {
-                    cmd_ops.push((ci, CmdOp::Dup));
-                    ui.close_menu();
+            let num_label = egui::RichText::new(format!("{:>2}", ci + 1))
+                .monospace()
+                .color(if dimmed { theme::DIMMED_NUM } else { theme::MUTED });
+            ui.add_sized([28.0, ui.spacing().interact_size.y], egui::Label::new(num_label))
+                .context_menu(|ui| {
+                    if ui.button("Duplicate command").clicked() {
+                        cmd_ops.push((ci, CmdOp::Dup));
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete command").clicked() {
+                        cmd_ops.push((ci, CmdOp::Del));
+                        ui.close_menu();
+                    }
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                with_row_buttons(ui, show_buttons, |ui| {
+                    if icon_button(ui, ph::TRASH, "Delete command") {
+                        cmd_ops.push((ci, CmdOp::Del));
+                    }
+                    if icon_button(ui, ph::COPY, "Duplicate command (Ctrl+D)") {
+                        cmd_ops.push((ci, CmdOp::Dup));
+                    }
+                });
+                let mut te = egui::TextEdit::multiline(&mut cmd.text)
+                    .id(te_id)
+                    .desired_rows(1)
+                    .desired_width(ui.available_width())
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("shell command");
+                if dimmed {
+                    te = te.text_color(theme::DIMMED_TEXT);
                 }
-                if ui.button("Delete command").clicked() {
-                    cmd_ops.push((ci, CmdOp::Del));
-                    ui.close_menu();
+                let te_resp = ui.add(te);
+                if te_resp.has_focus() {
+                    *focused_cmd = Some(ci);
                 }
+                if te_resp.changed() {
+                    mark_dirty = true;
+                }
+                let _ = te_resp.context_menu(|ui| {
+                    if ui.button("Duplicate command").clicked() {
+                        cmd_ops.push((ci, CmdOp::Dup));
+                        ui.close_menu();
+                    }
+                    if ui.button("Delete command").clicked() {
+                        cmd_ops.push((ci, CmdOp::Del));
+                        ui.close_menu();
+                    }
+                });
             });
         });
     });
-    let rect = egui::Rect::from_min_max(
-        egui::pos2(row_left, inner.response.rect.top()),
-        egui::pos2(row_left + row_width, inner.response.rect.bottom()),
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(row_left, row_top),
+        egui::vec2(row_width, ROW_HEIGHT),
     );
     cmd_rows.push((ci, rect));
     mark_dirty
@@ -1178,6 +1350,7 @@ impl PullPilotApp {
                                 ("pullpilot_group_grip", gid.clone()),
                                 DragGroup { gid: gid.clone() },
                                 dnd_enabled,
+                                theme::MUTED,
                                 "Drag to reorder groups",
                             );
                             let heading_resp = if is_renaming {
@@ -1285,6 +1458,7 @@ impl PullPilotApp {
                                         ("pullpilot_action_grip", gid.clone(), aid.clone()),
                                         DragAction { from_gid: gid.clone(), aid: aid.clone() },
                                         dnd_enabled,
+                                        theme::MUTED,
                                         "Drag to reorder or move to another group (Alt+Up/Down)",
                                     );
                                     ui.add(
@@ -1571,7 +1745,7 @@ impl PullPilotApp {
                     ui.label(egui::RichText::new(&group_name).strong());
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                fixed_row(ui, |ui| {
                     ui.label(egui::RichText::new("Action name").color(theme::MUTED));
                     if ui
                         .add(egui::TextEdit::singleline(&mut action.name).desired_width(340.0))
@@ -1580,123 +1754,190 @@ impl PullPilotApp {
                         mark_dirty = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(format!("{} Delete action", ph::TRASH))
-                                        .color(theme::DESTRUCTIVE),
-                                )
-                                .small()
-                                .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
-                            )
-                            .on_hover_text("Delete this action (asks for confirmation)")
-                            .clicked()
-                        {
-                            ops.push(Op::DeleteAction(gid.clone(), aid.clone()));
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(format!("{} Duplicate action", ph::COPY))
-                                    .small()
-                                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y * 1.25)),
-                            )
-                            .on_hover_text(
-                                "Copy this action with all its commands and settings (name gets \" (copy)\")",
-                            )
-                            .clicked()
-                        {
-                            ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
-                        }
+                        let menu = egui::menu::menu_custom_button(
+                            ui,
+                            egui::Button::new(ph::DOTS_THREE).small().min_size(egui::vec2(
+                                0.0,
+                                ui.spacing().interact_size.y * 1.25,
+                            )),
+                            |ui| {
+                                if ui
+                                    .button(format!("{} Duplicate action", ph::COPY))
+                                    .on_hover_text(
+                                        "Copy this action with all its commands and settings (name gets \" (copy)\")",
+                                    )
+                                    .clicked()
+                                {
+                                    ops.push(Op::DuplicateAction(gid.clone(), aid.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(
+                                        egui::RichText::new(format!("{} Delete action", ph::TRASH))
+                                            .color(theme::DESTRUCTIVE),
+                                    )
+                                    .on_hover_text("Delete this action (asks for confirmation)")
+                                    .clicked()
+                                {
+                                    ops.push(Op::DeleteAction(gid.clone(), aid.clone()));
+                                    ui.close_menu();
+                                }
+                            },
+                        );
+                        menu.response.on_hover_text("More actions");
                     });
                 });
 
                 ui.add_space(8.0);
-                if ui.checkbox(&mut action.wsl, "Run in WSL").changed() {
-                    mark_dirty = true;
-                }
-                if action.wsl {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Distro").color(theme::MUTED));
-                        let current = action.wsl_distro.clone().filter(|d| !d.trim().is_empty());
-                        let shown = current
-                            .clone()
-                            .unwrap_or_else(|| format!("Default ({default_distro})"));
-                        egui::ComboBox::from_id_salt(format!("distro_{}", action.id))
-                            .selected_text(shown)
-                            .width(230.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        current.is_none(),
-                                        format!("Default ({default_distro})"),
+                let options_id = egui::Id::new(("pullpilot_action_options_open", aid.as_str()));
+                let mut options_open =
+                    ui.data_mut(|d| *d.get_temp_mut_or_default::<bool>(options_id));
+                fixed_row(ui, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle = if options_open { "Done" } else { "Edit" };
+                        if ui
+                            .add(
+                                egui::Button::new(toggle)
+                                    .small()
+                                    .min_size(egui::vec2(
+                                        0.0,
+                                        ui.spacing().interact_size.y * 1.25,
+                                    )),
+                            )
+                            .on_hover_text(if options_open {
+                                "Hide the action options"
+                            } else {
+                                "Edit how this action runs"
+                            })
+                            .clicked()
+                        {
+                            options_open = !options_open;
+                        }
+                        let remaining = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(remaining, ui.available_height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(action_options_summary(
+                                            action,
+                                            &default_distro,
+                                        ))
+                                        .color(theme::MUTED),
                                     )
-                                    .clicked()
-                                {
-                                    action.wsl_distro = None;
-                                    mark_dirty = true;
-                                }
-                                let mut listed = distros.clone();
-                                if let Some(c) = &current {
-                                    if !listed.contains(c) {
-                                        listed.push(c.clone());
-                                    }
-                                }
-                                for d in listed {
-                                    let sel = current.as_deref() == Some(d.as_str());
-                                    if ui.selectable_label(sel, &d).clicked() {
-                                        action.wsl_distro = Some(d.clone());
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    });
+                });
+                ui.data_mut(|d| d.insert_temp(options_id, options_open));
+                if options_open {
+                    ui.add_space(4.0);
+                    fixed_row(ui, |ui| {
+                        option_label(ui, "Run in WSL");
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut action.wsl))
+                            .on_hover_text(
+                                "Run this action's commands in WSL (bash) instead of Windows PowerShell",
+                            )
+                            .changed()
+                        {
+                            mark_dirty = true;
+                        }
+                    });
+                    if action.wsl {
+                        fixed_row(ui, |ui| {
+                            option_label(ui, "Distro");
+                            let current =
+                                action.wsl_distro.clone().filter(|d| !d.trim().is_empty());
+                            let shown = current
+                                .clone()
+                                .unwrap_or_else(|| format!("Default ({default_distro})"));
+                            egui::ComboBox::from_id_salt(format!("distro_{}", action.id))
+                                .selected_text(shown)
+                                .width(230.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            current.is_none(),
+                                            format!("Default ({default_distro})"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action.wsl_distro = None;
                                         mark_dirty = true;
                                     }
-                                }
-                            });
+                                    let mut listed = distros.clone();
+                                    if let Some(c) = &current {
+                                        if !listed.contains(c) {
+                                            listed.push(c.clone());
+                                        }
+                                    }
+                                    for d in listed {
+                                        let sel = current.as_deref() == Some(d.as_str());
+                                        if ui.selectable_label(sel, &d).clicked() {
+                                            action.wsl_distro = Some(d.clone());
+                                            mark_dirty = true;
+                                        }
+                                    }
+                                });
+                        });
+                        fixed_row(ui, |ui| {
+                            option_label(ui, "");
+                            ui.label(
+                                egui::RichText::new(
+                                    "Commands are written to a bash script and launched through the WSL template (see Settings).",
+                                )
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                        });
+                    }
+                    fixed_row(ui, |ui| {
+                        option_label(ui, "Local directory");
+                        let mut cwd = action.cwd.clone().unwrap_or_default();
+                        let hint = if action.wsl {
+                            "optional, e.g. ~/repos/my-app"
+                        } else {
+                            "optional, e.g. C:\\repos\\my-app"
+                        };
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cwd)
+                                    .desired_width(430.0)
+                                    .hint_text(hint),
+                            )
+                            .changed()
+                        {
+                            action.cwd = if cwd.trim().is_empty() { None } else { Some(cwd) };
+                            mark_dirty = true;
+                        }
                     });
-                    ui.label(
-                        egui::RichText::new(
-                            "Commands are written to a bash script and launched through the WSL template (see Settings).",
-                        )
-                        .small()
-                        .color(theme::MUTED),
-                    );
+                    fixed_row(ui, |ui| {
+                        option_label(ui, "Stop on first error");
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut action.stop_on_error))
+                            .on_hover_text(
+                                "Stop at the first command that exits with an error instead of running the rest",
+                            )
+                            .changed()
+                        {
+                            mark_dirty = true;
+                        }
+                    });
+                    fixed_row(ui, |ui| {
+                        option_label(ui, "Keep terminal tab open");
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut action.keep_open))
+                            .on_hover_text("Keep the Windows Terminal tab open when the action finishes")
+                            .changed()
+                        {
+                            mark_dirty = true;
+                        }
+                    });
                 }
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Local directory").color(theme::MUTED));
-                    let mut cwd = action.cwd.clone().unwrap_or_default();
-                    let hint = if action.wsl {
-                        "optional, e.g. ~/repos/my-app"
-                    } else {
-                        "optional, e.g. C:\\repos\\my-app"
-                    };
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cwd)
-                                .desired_width(430.0)
-                                .hint_text(hint),
-                        )
-                        .changed()
-                    {
-                        action.cwd = if cwd.trim().is_empty() { None } else { Some(cwd) };
-                        mark_dirty = true;
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut action.stop_on_error, "Stop on first error")
-                        .changed()
-                    {
-                        mark_dirty = true;
-                    }
-                    ui.add_space(16.0);
-                    if ui
-                        .checkbox(&mut action.keep_open, "Keep terminal tab open when done")
-                        .changed()
-                    {
-                        mark_dirty = true;
-                    }
-                });
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -1714,6 +1955,17 @@ impl PullPilotApp {
                         egui::RichText::new("No commands yet — add at least one below.")
                             .color(theme::MUTED),
                     );
+                }
+                // Enter adds a row below the caret and multi-line paste creates
+                // one row per line; intercept both before the TextEdit sees them.
+                if let Some(ci) = focused_command_index(ui.ctx(), action.commands.len()) {
+                    let (dirty, focus) = handle_command_field_edits(ui, action, ci);
+                    if dirty {
+                        mark_dirty = true;
+                    }
+                    if let Some((row, col)) = focus {
+                        focus_command_field(ui.ctx(), row, col);
+                    }
                 }
                 let plan = runner::display_plan(&action.commands);
                 let mut cmd_ops: Vec<(usize, CmdOp)> = Vec::new();
@@ -3396,5 +3648,459 @@ mod tests {
             last,
             status
         );
+    }
+
+    struct EditorHarness {
+        ctx: egui::Context,
+        time: f64,
+        screen: egui::Rect,
+    }
+
+    impl EditorHarness {
+        fn new() -> Self {
+            Self {
+                ctx: headless_ctx(),
+                time: 0.0,
+                screen: egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1100.0, 760.0),
+                ),
+            }
+        }
+
+        fn draw(&mut self, app: &mut PullPilotApp, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let mut ops = Vec::new();
+            let out = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(self.screen),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.editor_panel(ui, &mut ops);
+                    });
+                },
+            );
+            for op in ops {
+                app.apply(op);
+            }
+            out
+        }
+
+        fn click(&mut self, app: &mut PullPilotApp, pos: egui::Pos2) -> egui::FullOutput {
+            self.draw(app, vec![egui::Event::PointerMoved(pos)]);
+            self.draw(app, vec![pointer_button(pos, true)]);
+            self.draw(app, vec![pointer_button(pos, false)])
+        }
+
+        fn set_caret(&self, ci: usize, start: usize, end: usize) {
+            let id = egui::Id::new(("pullpilot_cmd_text", ci));
+            let mut state =
+                egui::widgets::text_edit::TextEditState::load(&self.ctx, id).unwrap_or_default();
+            let range = if start == end {
+                egui::text::CCursorRange::one(egui::text::CCursor::new(start))
+            } else {
+                egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(start),
+                    egui::text::CCursor::new(end),
+                )
+            };
+            state.cursor.set_char_range(Some(range));
+            state.store(&self.ctx, id);
+        }
+
+        fn caret(&self, ci: usize) -> Option<usize> {
+            let id = egui::Id::new(("pullpilot_cmd_text", ci));
+            let range = egui::widgets::text_edit::TextEditState::load(&self.ctx, id)?
+                .cursor
+                .char_range()?;
+            Some(range.primary.index)
+        }
+
+        fn focused(&self) -> Option<egui::Id> {
+            self.ctx.memory(|m| m.focused())
+        }
+    }
+
+    #[test]
+    fn enter_in_command_row_adds_a_row_below_the_caret() {
+        let mut h = EditorHarness::new();
+        let mut app = test_app();
+        h.draw(&mut app, Vec::new());
+        let id0 = egui::Id::new(("pullpilot_cmd_text", 0usize));
+        h.ctx.memory_mut(|m| m.request_focus(id0));
+        h.draw(&mut app, Vec::new());
+        h.set_caret(0, 4, 4);
+        h.draw(&mut app, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let cmds: Vec<String> = app.config.groups[0].actions[0]
+            .commands
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(cmds, vec!["git ", "pull --rebase", "git log -1 --oneline"]);
+        assert!(cmds.iter().all(|c| !c.contains('\n')));
+        assert_eq!(
+            h.focused(),
+            Some(egui::Id::new(("pullpilot_cmd_text", 1usize)))
+        );
+        assert_eq!(h.caret(1), Some(0));
+
+        // Enter at the end of a row adds an empty row and focuses it.
+        h.ctx.memory_mut(|m| m.request_focus(id0));
+        h.draw(&mut app, Vec::new());
+        h.set_caret(0, 4, 4);
+        h.draw(&mut app, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let cmds: Vec<String> = app.config.groups[0].actions[0]
+            .commands
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(cmds, vec!["git ", "", "pull --rebase", "git log -1 --oneline"]);
+        assert_eq!(
+            h.focused(),
+            Some(egui::Id::new(("pullpilot_cmd_text", 1usize)))
+        );
+    }
+
+    #[test]
+    fn pasting_multiple_lines_in_command_row_creates_one_row_per_line() {
+        let mut h = EditorHarness::new();
+        let mut app = test_app();
+        app.config.groups[0].actions[0].commands = vec![config::Command::new("")];
+        h.draw(&mut app, Vec::new());
+        let id0 = egui::Id::new(("pullpilot_cmd_text", 0usize));
+        h.ctx.memory_mut(|m| m.request_focus(id0));
+        h.draw(&mut app, Vec::new());
+        h.set_caret(0, 0, 0);
+        h.draw(
+            &mut app,
+            vec![egui::Event::Paste(
+                "echo one\r\necho two\necho three\n".to_string(),
+            )],
+        );
+        let cmds: Vec<String> = app.config.groups[0].actions[0]
+            .commands
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(cmds, vec!["echo one", "echo two", "echo three"]);
+        assert_eq!(
+            h.focused(),
+            Some(egui::Id::new(("pullpilot_cmd_text", 2usize)))
+        );
+        assert_eq!(h.caret(2), Some(10));
+
+        // A single-line paste is still handled by the text field itself.
+        h.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::new(("pullpilot_cmd_text", 1usize))));
+        h.draw(&mut app, Vec::new());
+        h.set_caret(1, 8, 8);
+        h.draw(&mut app, vec![egui::Event::Paste(" two".to_string())]);
+        assert_eq!(
+            app.config.groups[0].actions[0].commands[1].text,
+            "echo two two"
+        );
+    }
+
+    #[test]
+    fn action_options_collapse_to_summary_row_and_expand_aligned() {
+        let mut h = EditorHarness::new();
+        let mut app = test_app();
+        let out = h.draw(&mut app, Vec::new());
+        let summary = action_options_summary(
+            &app.config.groups[0].actions[0],
+            &app.config.settings.default_wsl_distro,
+        );
+        assert!(summary.contains("WSL (default distro: Ubuntu)"), "{summary}");
+        assert!(
+            find_text(&out, |t| t == summary).is_some(),
+            "summary row missing: {summary}"
+        );
+        assert!(find_text(&out, |t| t == "Edit").is_some());
+        for hidden in [
+            "Run in WSL",
+            "Distro",
+            "Local directory",
+            "Stop on first error",
+            "Keep terminal tab open",
+        ] {
+            assert!(
+                find_text(&out, |t| t == hidden).is_none(),
+                "{hidden} should be collapsed"
+            );
+        }
+
+        let edit = find_text(&out, |t| t == "Edit").unwrap();
+        h.click(&mut app, edit.center());
+        let out = h.draw(&mut app, Vec::new());
+        assert!(find_text(&out, |t| t == "Done").is_some());
+        let labels = [
+            "Run in WSL",
+            "Distro",
+            "Local directory",
+            "Stop on first error",
+            "Keep terminal tab open",
+        ];
+        let texts = output_texts(&out);
+        let label_rect = |label: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("missing expanded option label {label}"))
+        };
+        let first_left = label_rect(labels[0]).left();
+        for label in labels {
+            let r = label_rect(label);
+            assert!(
+                (r.left() - first_left).abs() < 0.01,
+                "labels must share one left edge: {label} at {r:?}"
+            );
+        }
+
+        let fills = output_rect_fills(&out);
+        let checkbox_rects: Vec<egui::Rect> = fills
+            .iter()
+            .filter(|(r, f)| *f == theme::INPUT && r.width() <= 20.0 && r.height() <= 20.0)
+            .filter(|(r, _)| {
+                let top = label_rect("Run in WSL").center().y - 20.0;
+                let bottom = label_rect("Keep terminal tab open").center().y + 20.0;
+                r.center().y >= top && r.center().y <= bottom
+            })
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(
+            checkbox_rects.len(),
+            3,
+            "three option checkboxes expected: {checkbox_rects:?}"
+        );
+        for label in ["Run in WSL", "Stop on first error", "Keep terminal tab open"] {
+            let ly = label_rect(label).center().y;
+            let cb = checkbox_rects
+                .iter()
+                .min_by(|a, b| {
+                    (a.center().y - ly)
+                        .abs()
+                        .partial_cmp(&(b.center().y - ly).abs())
+                        .unwrap()
+                })
+                .unwrap();
+            assert!(
+                (cb.center().y - ly).abs() < 1.0,
+                "{label} checkbox not vertically centred: {cb:?} vs {ly}"
+            );
+            assert!(
+                (cb.left() - checkbox_rects[0].left()).abs() < 0.01,
+                "checkbox columns differ: {cb:?} vs {:?}",
+                checkbox_rects[0]
+            );
+        }
+        let dir_y = label_rect("Local directory").center().y;
+        let dir_field = fills
+            .iter()
+            .find(|(r, f)| {
+                *f == theme::INPUT && r.width() > 100.0 && (r.center().y - dir_y).abs() < 2.0
+            })
+            .map(|(r, _)| *r)
+            .expect("directory field");
+        assert!(
+            (dir_field.left() - checkbox_rects[0].left()).abs() < 0.01,
+            "fields must start at the same column: {dir_field:?} vs {:?}",
+            checkbox_rects[0]
+        );
+        assert!(
+            (dir_field.center().y - dir_y).abs() < 1.0,
+            "directory field not vertically centred: {dir_field:?} vs {dir_y}"
+        );
+
+        let done = find_text(&out, |t| t == "Done").unwrap();
+        let _ = h.click(&mut app, done.center());
+        let out = h.draw(&mut app, Vec::new());
+        assert!(find_text(&out, |t| t == "Edit").is_some());
+        assert!(find_text(&out, |t| t == "Local directory").is_none());
+    }
+
+    #[test]
+    fn header_more_menu_holds_duplicate_and_delete_action() {
+        let mut h = EditorHarness::new();
+        let mut app = test_app();
+        let out = h.draw(&mut app, Vec::new());
+        assert!(find_text(&out, |t| t.contains("Duplicate action")).is_none());
+        assert!(find_text(&out, |t| t.contains("Delete action")).is_none());
+        let dots = find_text(&out, |t| t == ph::DOTS_THREE).expect("header ... button");
+        h.click(&mut app, dots.center());
+        h.draw(&mut app, Vec::new());
+        let out = h.draw(&mut app, Vec::new());
+        let dup = find_text(&out, |t| t.contains("Duplicate action")).expect("duplicate item");
+        let del = find_text(&out, |t| t.contains("Delete action")).expect("delete item");
+        assert!(del.top() > dup.top(), "menu order: duplicate then delete");
+
+        let original_aid = app.config.groups[0].actions[0].id.clone();
+        h.click(&mut app, dup.center());
+        assert_eq!(app.config.groups[0].actions.len(), 3);
+        assert_eq!(app.config.groups[0].actions[1].name, "Pull (copy)");
+        let copy_aid = app.config.groups[0].actions[1].id.clone();
+        assert_ne!(copy_aid, original_aid);
+        assert_eq!(
+            app.selected,
+            Some((app.config.groups[0].id.clone(), copy_aid.clone()))
+        );
+
+        // Open the menu on the copy and delete it (asks for confirmation).
+        let out = h.draw(&mut app, Vec::new());
+        let dots = find_text(&out, |t| t == ph::DOTS_THREE).unwrap();
+        h.click(&mut app, dots.center());
+        h.draw(&mut app, Vec::new());
+        let out = h.draw(&mut app, Vec::new());
+        let del = find_text(&out, |t| t.contains("Delete action")).unwrap();
+        h.click(&mut app, del.center());
+        assert!(matches!(
+            app.confirm,
+            Some(Confirm::DeleteAction(_, ref a)) if *a == copy_aid
+        ));
+    }
+
+    fn output_text_colors(out: &egui::FullOutput) -> Vec<(String, egui::Color32, egui::Rect)> {
+        fn walk(
+            shape: &egui::Shape,
+            out: &mut Vec<(String, egui::Color32, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let mut color = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .unwrap_or(t.fallback_color);
+                    if color == egui::Color32::PLACEHOLDER {
+                        color = t.fallback_color;
+                    }
+                    out.push((
+                        t.galley.text().to_string(),
+                        color,
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut v);
+        }
+        v
+    }
+
+    fn output_checkmark_colors(out: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(
+            shape: &egui::Shape,
+            out: &mut Vec<(egui::Rect, egui::Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(s, out);
+                    }
+                }
+                egui::Shape::Path(p) if p.points.len() == 3 => {
+                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                        let rect = egui::Rect::from_points(&p.points);
+                        out.push((rect, c));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut v);
+        }
+        v
+    }
+
+    #[test]
+    fn command_rows_centre_checkboxes_and_dim_disabled_rows() {
+        let mut h = EditorHarness::new();
+        let mut app = test_app();
+        app.config.groups[0].actions[0].commands[0].enabled = false;
+        let out = h.draw(&mut app, Vec::new());
+
+        // Disabled row: command text, grip, number and checkmark all dimmed.
+        let texts = output_text_colors(&out);
+        for (t, c, _) in &texts {
+            if t.contains("git pull --rebase") {
+                assert_eq!(*c, theme::DIMMED_TEXT, "disabled command text must dim");
+            }
+            if t.contains("git log -1 --oneline") {
+                assert_eq!(*c, theme::TEXT, "enabled command text stays bright");
+            }
+        }
+        let grips: Vec<egui::Color32> = texts
+            .iter()
+            .filter(|(t, _, _)| t == ph::DOTS_SIX_VERTICAL)
+            .map(|(_, c, _)| *c)
+            .collect();
+        assert_eq!(grips, vec![theme::DIMMED_TEXT, theme::MUTED], "grip colours");
+        let nums: Vec<(&str, egui::Color32)> = texts
+            .iter()
+            .filter(|(t, _, _)| t.trim() == "1" || t.trim() == "2")
+            .map(|(t, c, _)| (t.as_str(), *c))
+            .collect();
+        assert!(
+            nums.iter().any(|(t, c)| t.trim() == "1" && *c == theme::DIMMED_NUM),
+            "disabled number must dim: {nums:?}"
+        );
+        let marks = output_checkmark_colors(&out);
+        assert_eq!(marks.len(), 1, "one checked command box: {marks:?}");
+        assert_eq!(marks[0].1, theme::TEXT, "enabled checkmark stays bright");
+
+        // Checkboxes are vertically centred with their command fields.
+        let cmd_y = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _, _)| t.contains(needle))
+                .map(|(_, _, r)| r.center().y)
+                .unwrap()
+        };
+        let fills = output_rect_fills(&out);
+        let field_rect = |y: f32| {
+            fills
+                .iter()
+                .filter(|(r, f)| *f == theme::INPUT && r.width() > 200.0)
+                .map(|(r, _)| *r)
+                .find(|r| (r.center().y - y).abs() < 12.0)
+        };
+        let checkbox_rects: Vec<egui::Rect> = fills
+            .iter()
+            .filter(|(r, f)| *f == theme::INPUT && r.width() <= 20.0 && r.height() <= 20.0)
+            .map(|(r, _)| *r)
+            .collect();
+        for needle in ["git pull --rebase", "git log -1 --oneline"] {
+            let y = cmd_y(needle);
+            let field = field_rect(y).unwrap_or_else(|| panic!("field for {needle}"));
+            let cb = checkbox_rects
+                .iter()
+                .min_by(|a, b| {
+                    (a.center().y - field.center().y)
+                        .abs()
+                        .partial_cmp(&(b.center().y - field.center().y).abs())
+                        .unwrap()
+                })
+                .unwrap();
+            assert!(
+                (cb.center().y - field.center().y).abs() < 0.5,
+                "checkbox {cb:?} not centred in field {field:?} for {needle}"
+            );
+        }
     }
 }

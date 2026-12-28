@@ -163,6 +163,46 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w as u32, h as u32, rgba))
 }
 
+/// Local wall-clock parts (year, month, day, hour, minute) for unix seconds.
+#[cfg(windows)]
+pub fn local_parts(unix: u64) -> Option<(u16, u16, u16, u16, u16)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = (unix as u128 + 11_644_473_600u128).checked_mul(10_000_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+    }
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some((local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute))
+}
+
+/// Display a unix timestamp in local time: just `HH:MM` when it is today,
+/// `MM-DD HH:MM` within the same year, otherwise the full date and time.
+pub fn format_run_time(unix: u64, now: u64) -> String {
+    #[cfg(windows)]
+    {
+        if let (Some(a), Some(b)) = (local_parts(unix), local_parts(now)) {
+            if (a.0, a.1, a.2) == (b.0, b.1, b.2) {
+                return format!("{:02}:{:02}", a.3, a.4);
+            }
+            if a.0 == b.0 {
+                return format!("{:02}-{:02} {:02}:{:02}", a.1, a.2, a.3, a.4);
+            }
+            return format!("{:04}-{:02}-{:02} {:02}:{:02}", a.0, a.1, a.2, a.3, a.4);
+        }
+    }
+    let _ = now;
+    utc_stamp(unix).get(11..16).unwrap_or("").to_string()
+}
+
 /// Append one line to `%LOCALAPPDATA%\PullPilot\pullpilot.log` (best effort).
 pub fn log_line(msg: &str) {
     use std::io::Write;

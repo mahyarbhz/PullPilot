@@ -25,6 +25,8 @@ pub const TEXT: egui::Color32 = egui::Color32::from_rgb(0xFE, 0xF3, 0xE2);
 pub const MUTED: egui::Color32 = egui::Color32::from_rgb(0xB5, 0xA0, 0x8A);
 /// Destructive text/icons; always pair with an icon or a label.
 pub const DESTRUCTIVE: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x6B, 0x6B);
+/// Successful run status text.
+pub const SUCCESS: egui::Color32 = egui::Color32::from_rgb(0x8F, 0xBF, 0x6A);
 
 // Hover / pressed variants, all derived from the palette above.
 const HOVER_SURFACE: egui::Color32 = egui::Color32::from_rgb(0x29, 0x20, 0x19); // SURFACE + 6% TEXT
@@ -253,7 +255,7 @@ impl egui::Widget for Tab<'_> {
 pub fn selectable_row<R>(
     ui: &mut egui::Ui,
     selected: bool,
-    add_contents: impl FnOnce(&mut egui::Ui, egui::Color32) -> R,
+    add_contents: impl FnOnce(&mut egui::Ui, egui::Color32, bool) -> R,
 ) -> (egui::Response, R) {
     let width = ui.available_width();
     let height = ui.spacing().interact_size.y.max(24.0);
@@ -278,6 +280,6 @@ pub fn selectable_row<R>(
             .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    let out = add_contents(&mut child, text_color);
+    let out = add_contents(&mut child, text_color, hovered);
     (response, out)
 }

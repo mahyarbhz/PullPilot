@@ -9,6 +9,7 @@ use crate::autostart;
 use crate::config::{self, Action, Group, WtWindowMode};
 use crate::paths;
 use crate::runner;
+use crate::runs;
 use crate::theme;
 use crate::util;
 use crate::wsl;
@@ -132,6 +133,80 @@ fn filter_groups(groups: &[Group], query: &str) -> Vec<Option<Vec<usize>>> {
             }
         })
         .collect()
+}
+
+/// One action in the Ctrl+K palette: its ids plus the text shown in the row.
+#[derive(Clone, Debug, PartialEq)]
+struct PaletteHit {
+    gid: String,
+    aid: String,
+    group: String,
+    action: String,
+    wsl: bool,
+}
+
+/// Every action matching a palette query, in sidebar order. Uses the same
+/// matching rules as the sidebar filter (group name, action name, command text).
+fn palette_hits(groups: &[Group], query: &str) -> Vec<PaletteHit> {
+    let q = query.trim().to_lowercase();
+    let mut out = Vec::new();
+    for (g, vis) in groups.iter().zip(filter_groups(groups, &q)) {
+        let Some(indices) = vis else {
+            continue;
+        };
+        for ai in indices {
+            let Some(a) = g.actions.get(ai) else {
+                continue;
+            };
+            out.push(PaletteHit {
+                gid: g.id.clone(),
+                aid: a.id.clone(),
+                group: g.name.clone(),
+                action: a.name.clone(),
+                wsl: a.wsl,
+            });
+        }
+    }
+    out
+}
+
+/// Text and colour for an action's last-run status. Returns `None` when the
+/// action has never run.
+fn run_status_display(rec: &runs::RunRecord, now: u64) -> (String, String, String, egui::Color32) {
+    // (compact sidebar text, full run-bar text, tooltip, colour)
+    let time = util::format_run_time(rec.finished_at.unwrap_or(rec.started_at), now);
+    match rec.status {
+        runs::RunStatus::Running => {
+            let since = util::format_run_time(rec.started_at, now);
+            (
+                "running".to_string(),
+                format!("Running since {since}…"),
+                format!("Running since {since}"),
+                theme::ACTIVE,
+            )
+        }
+        runs::RunStatus::Succeeded => {
+            let code = rec.exit_code.unwrap_or(0);
+            (
+                format!("{time} ok"),
+                format!("Last run {time} · succeeded"),
+                format!("Last run {time} · succeeded (exit {code})"),
+                theme::SUCCESS,
+            )
+        }
+        runs::RunStatus::Failed => {
+            let detail = rec
+                .exit_code
+                .map(|c| format!("failed (exit {c})"))
+                .unwrap_or_else(|| "failed".to_string());
+            (
+                format!("{time} failed"),
+                format!("Last run {time} · {detail}"),
+                format!("Last run {time} · {detail}"),
+                theme::DESTRUCTIVE,
+            )
+        }
+    }
 }
 
 /// Small icon-only button with a tooltip, using the Phosphor icon font.
@@ -458,6 +533,12 @@ enum CmdOp {
     Dup,
 }
 
+struct PaletteState {
+    query: String,
+    selected: usize,
+    focus_pending: bool,
+}
+
 struct PullPilotApp {
     config: config::Config,
     selected: Option<(String, String)>,
@@ -472,6 +553,9 @@ struct PullPilotApp {
     search: String,
     renaming: Option<RenameState>,
     undo: Option<UndoNotice>,
+    palette: Option<PaletteState>,
+    last_runs: runs::LastRuns,
+    last_runs_poll: Instant,
 }
 
 impl PullPilotApp {
@@ -503,6 +587,9 @@ impl PullPilotApp {
             search: String::new(),
             renaming: None,
             undo: None,
+            palette: None,
+            last_runs: runs::load_reconciled(util::now_unix()),
+            last_runs_poll: Instant::now(),
         }
     }
 
@@ -569,6 +656,165 @@ impl PullPilotApp {
         match runner::run_action(&settings, &group, &action) {
             Ok(msg) => self.status = Some((msg, false)),
             Err(e) => self.status = Some((e, true)),
+        }
+        // Pick up the "running" record that run_action just wrote.
+        self.last_runs = runs::load_reconciled(util::now_unix());
+        self.last_runs_poll = Instant::now();
+    }
+
+    /// Global editor shortcuts: Ctrl+K opens (or refocuses) the action palette.
+    fn global_shortcuts(&mut self, ctx: &egui::Context) {
+        let palette_key =
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K));
+        if palette_key && self.renaming.is_none() && self.confirm.is_none() {
+            match &mut self.palette {
+                Some(p) => p.focus_pending = true,
+                None => {
+                    self.palette = Some(PaletteState {
+                        query: String::new(),
+                        selected: 0,
+                        focus_pending: true,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Ctrl+K modal: search every action and run the highlighted one with Enter
+    /// (or a click). Escape closes it; Up/Down move the selection.
+    fn palette_window(&mut self, ctx: &egui::Context, ops: &mut Vec<Op>) {
+        if self.palette.is_none() {
+            return;
+        }
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if esc {
+            self.palette = None;
+            return;
+        }
+        let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+        let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+        let mut run: Option<(String, String)> = None;
+        let mut moved = false;
+        {
+            let Some(p) = self.palette.as_mut() else {
+                return;
+            };
+            let hits = palette_hits(&self.config.groups, &p.query);
+            if hits.is_empty() {
+                p.selected = 0;
+            } else {
+                if down {
+                    p.selected = (p.selected + 1) % hits.len();
+                    moved = true;
+                }
+                if up {
+                    p.selected = (p.selected + hits.len() - 1) % hits.len();
+                    moved = true;
+                }
+                if p.selected >= hits.len() {
+                    p.selected = hits.len() - 1;
+                }
+                if enter {
+                    if let Some(h) = hits.get(p.selected) {
+                        run = Some((h.gid.clone(), h.aid.clone()));
+                    }
+                }
+            }
+            egui::Window::new("Run an action")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 90.0])
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    let search_id = egui::Id::new("pullpilot_palette_search");
+                    if p.focus_pending {
+                        ui.memory_mut(|m| m.request_focus(search_id));
+                        p.focus_pending = false;
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut p.query)
+                            .id(search_id)
+                            .desired_width(ui.available_width())
+                            .hint_text("Search all actions and run one"),
+                    );
+                    if resp.changed() {
+                        p.selected = 0;
+                    }
+                    ui.add_space(2.0);
+                    ui.separator();
+                    let hits = palette_hits(&self.config.groups, &p.query);
+                    if p.selected >= hits.len() {
+                        p.selected = hits.len().saturating_sub(1);
+                    }
+                    if hits.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("No actions match.").color(theme::MUTED));
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, hit) in hits.iter().enumerate() {
+                                let selected = i == p.selected;
+                                let (row, _) =
+                                    theme::selectable_row(ui, selected, |ui, text_color, _| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&hit.action).color(text_color),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if hit.wsl {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("· WSL")
+                                                        .small()
+                                                        .color(theme::MUTED),
+                                                )
+                                                .selectable(false),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&hit.group)
+                                                            .small()
+                                                            .color(theme::MUTED),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
+                                    });
+                                let row = row.on_hover_text(format!(
+                                    "{} · {} — Enter runs it",
+                                    hit.group, hit.action
+                                ));
+                                if moved && selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if row.clicked() {
+                                    run = Some((hit.gid.clone(), hit.aid.clone()));
+                                }
+                            }
+                        });
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("↑↓ move · Enter run · Esc close")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                });
+        }
+        if let Some((gid, aid)) = run {
+            self.palette = None;
+            ops.push(Op::SelectAction(gid.clone(), aid.clone()));
+            ops.push(Op::Run(gid, aid));
         }
     }
 
@@ -861,6 +1107,8 @@ impl PullPilotApp {
         let mut mark_dirty = false;
         let mut renaming = self.renaming.take();
         let ctx = ui.ctx().clone();
+        let last_runs = self.last_runs.actions.clone();
+        let runs_now = util::now_unix();
 
         // Alt+Up/Down reorders the selected action (crossing group boundaries at
         // the edges). Leave the keys alone when a text field owns the keyboard.
@@ -1027,24 +1275,46 @@ impl PullPilotApp {
                             } else {
                                 action.name.clone()
                             };
-                            let label = truncate_chars(&label, 30);
+                            let label = truncate_chars(&label, if last_runs.contains_key(&aid) { 14 } else { 30 });
                             let display = if action.wsl { format!("{label}  ·  WSL") } else { label };
-                            let (row_resp, _) = theme::selectable_row(ui, is_sel, |ui, text_color| {
-                                let _ = drag_grip(
-                                    ui,
-                                    ("pullpilot_action_grip", gid.clone(), aid.clone()),
-                                    DragAction { from_gid: gid.clone(), aid: aid.clone() },
-                                    dnd_enabled,
-                                    "Drag to reorder or move to another group (Alt+Up/Down)",
-                                );
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(display).color(text_color))
-                                        .selectable(false),
-                                )
-                            });
+                            let run_rec = last_runs.get(&aid).cloned();
+                            let (row_resp, run_clicked) =
+                                theme::selectable_row(ui, is_sel, |ui, text_color, hovered| {
+                                    let _ = drag_grip(
+                                        ui,
+                                        ("pullpilot_action_grip", gid.clone(), aid.clone()),
+                                        DragAction { from_gid: gid.clone(), aid: aid.clone() },
+                                        dnd_enabled,
+                                        "Drag to reorder or move to another group (Alt+Up/Down)",
+                                    );
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(display).color(text_color))
+                                            .selectable(false),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let clicked = with_row_buttons(ui, hovered, |ui| {
+                                            icon_button(ui, ph::PLAY, "Run action (Ctrl+Enter)")
+                                        });
+                                        if let Some(rec) = &run_rec {
+                                            let (short, _, tip, color) = run_status_display(rec, runs_now);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(short).small().color(color),
+                                                )
+                                                .selectable(false),
+                                            )
+                                            .on_hover_text(tip);
+                                        }
+                                        clicked
+                                    })
+                                    .inner
+                                });
                             let row_rect = row_resp.rect;
                             let resp = row_resp.on_hover_text("Right-click to duplicate or run");
-                            if resp.clicked() {
+                            if run_clicked {
+                                ops.push(Op::SelectAction(gid.clone(), aid.clone()));
+                                ops.push(Op::Run(gid.clone(), aid.clone()));
+                            } else if resp.clicked() {
                                 ops.push(Op::SelectAction(gid.clone(), aid.clone()));
                             }
                             resp.context_menu(|ui| {
@@ -1164,6 +1434,20 @@ impl PullPilotApp {
             self.selected = None;
             return;
         };
+        let can_run_selected =
+            !runner::clean_commands(&self.config.groups[gi].actions[ai]).is_empty();
+        let ctrl_enter = if self.palette.is_none()
+            && self.renaming.is_none()
+            && self.confirm.is_none()
+        {
+            ui.ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter))
+        } else {
+            false
+        };
+        if ctrl_enter && can_run_selected {
+            ops.push(Op::Run(gid.clone(), aid.clone()));
+        }
 
         let group_name = self.config.groups[gi].name.clone();
         let distros = self.distros.clone();
@@ -1175,6 +1459,8 @@ impl PullPilotApp {
             .count();
         let wsl_on = self.config.groups[gi].actions[ai].wsl;
         let status = self.status.clone();
+        let run_rec = self.last_runs.actions.get(&aid).cloned();
+        let runs_now = util::now_unix();
         let mut run_clicked = false;
         let mut mark_dirty = false;
 
@@ -1221,7 +1507,7 @@ impl PullPilotApp {
                         })
                         .inner;
                     if run_resp
-                        .on_hover_text("Open Windows Terminal and run the commands in order")
+                        .on_hover_text("Open Windows Terminal and run the commands in order (Ctrl+Enter)")
                         .clicked()
                     {
                         run_clicked = true;
@@ -1236,12 +1522,22 @@ impl PullPilotApp {
                         .small()
                         .color(theme::MUTED),
                     );
+                    if let Some(rec) = &run_rec {
+                        let (_, full, tip, color) = run_status_display(rec, runs_now);
+                        ui.add(egui::Label::new(egui::RichText::new(full).small().color(color)))
+                            .on_hover_text(tip);
+                    }
                     if let Some((msg, is_err)) = &status {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(msg)
-                                    .small()
-                                    .color(if *is_err { theme::DESTRUCTIVE } else { theme::ACTIVE }),
+                            // Truncate to the remaining width so the launch
+                            // message never overlaps the last-run label.
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg)
+                                        .small()
+                                        .color(if *is_err { theme::DESTRUCTIVE } else { theme::ACTIVE }),
+                                )
+                                .truncate(),
                             );
                         });
                     }
@@ -1776,8 +2072,15 @@ impl eframe::App for PullPilotApp {
         if !self.position_checked {
             self.clamp_to_screen(ctx);
         }
+        // Refresh last-run status: result files are written by the terminal
+        // scripts, so poll them a few times a second while the editor is open.
+        if self.last_runs_poll.elapsed() >= Duration::from_millis(700) {
+            self.last_runs = runs::load_reconciled(util::now_unix());
+            self.last_runs_poll = Instant::now();
+        }
 
         let mut ops: Vec<Op> = Vec::new();
+        self.global_shortcuts(ctx);
 
         egui::TopBottomPanel::top("top")
             .frame(theme::background_panel(&ctx.style()))
@@ -1826,6 +2129,10 @@ impl eframe::App for PullPilotApp {
             }
         }
 
+        if self.palette.is_some() {
+            self.palette_window(ctx, &mut ops);
+        }
+
         if let Some(c) = self.confirm.clone() {
             self.confirm_window(ctx, c);
         }
@@ -1846,6 +2153,7 @@ impl eframe::App for PullPilotApp {
             }
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        ctx.request_repaint_after(Duration::from_millis(700));
     }
 }
 
@@ -2073,7 +2381,45 @@ mod tests {
             search: String::new(),
             renaming: None,
             undo: None,
+            palette: None,
+            last_runs: runs::LastRuns::default(),
+            last_runs_poll: Instant::now(),
         }
+    }
+
+    #[test]
+    fn run_status_display_covers_running_succeeded_and_failed() {
+        let rec = |status, exit_code, started_at, finished_at| runs::RunRecord {
+            run_id: "r".into(),
+            started_at,
+            finished_at,
+            status,
+            exit_code,
+        };
+        let now = 1_800_000_000u64;
+        let (short, full, tip, color) = run_status_display(
+            &rec(runs::RunStatus::Succeeded, Some(0), 1_799_999_000, Some(1_799_999_060)),
+            now,
+        );
+        assert!(short.ends_with(" ok"), "{short}");
+        assert!(full.contains("succeeded"), "{full}");
+        assert!(tip.contains("exit 0"), "{tip}");
+        assert_eq!(color, theme::SUCCESS);
+
+        let (short, full, tip, color) = run_status_display(
+            &rec(runs::RunStatus::Failed, Some(3), 1_799_999_000, Some(1_799_999_060)),
+            now,
+        );
+        assert!(short.ends_with(" failed"), "{short}");
+        assert!(full.contains("failed (exit 3)"), "{full}");
+        assert!(tip.contains("exit 3"), "{tip}");
+        assert_eq!(color, theme::DESTRUCTIVE);
+
+        let (short, full, _, color) =
+            run_status_display(&rec(runs::RunStatus::Running, None, 1_799_999_000, None), now);
+        assert_eq!(short, "running");
+        assert!(full.starts_with("Running since "), "{full}");
+        assert_eq!(color, theme::ACTIVE);
     }
 
     #[test]
@@ -2726,6 +3072,9 @@ mod tests {
             search: String::new(),
             renaming: None,
             undo: None,
+            palette: None,
+            last_runs: runs::LastRuns::default(),
+            last_runs_poll: Instant::now(),
         };
         app.selected = Some((
             app.config.groups[0].id.clone(),
@@ -2776,5 +3125,276 @@ mod tests {
         assert_eq!(cmds[0].text, "git pull --rebase");
         assert_eq!(cmds[1].text, "git pull --rebase");
         assert_eq!(cmds[2].text, "git log -1 --oneline");
+    }
+
+    #[test]
+    fn palette_hits_match_all_actions_by_group_action_or_command() {
+        let groups = config::seed_groups();
+        let all = palette_hits(&groups, "");
+        let pairs = |hits: &[PaletteHit]| -> Vec<(String, String)> {
+            hits.iter().map(|h| (h.gid.clone(), h.aid.clone())).collect()
+        };
+        assert_eq!(
+            pairs(&all),
+            vec![
+                ("g_example".to_string(), "a_example_pull".to_string()),
+                ("g_example".to_string(), "a_example_restart".to_string()),
+                ("g_server".to_string(), "a_server_update".to_string()),
+            ]
+        );
+        // "pull" matches the Pull action and Server Update's git pull command
+        assert_eq!(
+            pairs(&palette_hits(&groups, "pull")),
+            vec![
+                ("g_example".to_string(), "a_example_pull".to_string()),
+                ("g_server".to_string(), "a_server_update".to_string()),
+            ]
+        );
+        let server = palette_hits(&groups, "server update");
+        assert_eq!(server.len(), 1);
+        assert_eq!(server[0].action, "Server Update");
+        assert!(!server[0].wsl);
+        // a group name matches every action in that group
+        assert_eq!(palette_hits(&groups, "example group").len(), 2);
+        assert!(palette_hits(&groups, "zzz-nothing").is_empty());
+    }
+
+    #[test]
+    fn ctrl_k_opens_palette_and_enter_runs_the_match() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp,
+                        events: Vec<egui::Event>|
+         -> (egui::FullOutput, Vec<Op>) {
+            time += 0.05;
+            let mut ops = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.palette_window(ctx, &mut ops),
+            );
+            (out, ops)
+        };
+        // Ctrl+K opens the palette (and Ctrl+K again keeps the query while refocusing).
+        let ctrl_k = || vec![key_event(egui::Key::K, egui::Modifiers::COMMAND)];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: ctrl_k(),
+                ..Default::default()
+            },
+            |ctx| app.global_shortcuts(ctx),
+        );
+        assert!(app.palette.is_some());
+        app.palette.as_mut().unwrap().query = "server update".to_string();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: ctrl_k(),
+                ..Default::default()
+            },
+            |ctx| app.global_shortcuts(ctx),
+        );
+        assert_eq!(app.palette.as_ref().unwrap().query, "server update");
+        assert!(app.palette.as_ref().unwrap().focus_pending);
+        // Enter runs the filtered action and closes the palette.
+        draw(&mut app, Vec::new());
+        let (_, ops) = draw(&mut app, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.palette.is_none());
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::Run(g, a) if g == "g_server" && a == "a_server_update")),
+            "expected Server Update to run"
+        );
+        // ArrowDown selects the second action in the unfiltered list.
+        app.palette = Some(PaletteState {
+            query: String::new(),
+            selected: 0,
+            focus_pending: false,
+        });
+        draw(
+            &mut app,
+            vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        );
+        assert_eq!(app.palette.as_ref().unwrap().selected, 1);
+        let (_, ops) = draw(&mut app, vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(
+            ops.iter().any(
+                |o| matches!(o, Op::Run(g, a) if g == "g_example" && a == "a_example_restart")
+            ),
+            "expected Restart to run"
+        );
+        // Escape closes the palette without running anything.
+        app.palette = Some(PaletteState {
+            query: String::new(),
+            selected: 0,
+            focus_pending: false,
+        });
+        let (_, ops) = draw(&mut app, vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.palette.is_none());
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn ctrl_enter_runs_the_selected_action_even_from_a_command_field() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let draw = |ctx: &egui::Context,
+                    app: &mut PullPilotApp,
+                    events: Vec<egui::Event>|
+         -> Vec<Op> {
+            let mut ops = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.editor_panel(ui, &mut ops);
+                    });
+                },
+            );
+            ops
+        };
+        draw(&ctx, &mut app, Vec::new());
+        let ops = draw(
+            &ctx,
+            &mut app,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::COMMAND)],
+        );
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::Run(g, a) if g == "g_example" && a == "a_example_pull")),
+            "Ctrl+Enter should run the selected action"
+        );
+        // Still works while a command text box owns the keyboard.
+        ctx.memory_mut(|m| {
+            m.request_focus(egui::Id::new(("pullpilot_cmd_text", 0usize)));
+        });
+        draw(&ctx, &mut app, Vec::new());
+        let ops = draw(
+            &ctx,
+            &mut app,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::COMMAND)],
+        );
+        assert!(ops
+            .iter()
+            .any(|o| matches!(o, Op::Run(g, a) if g == "g_example" && a == "a_example_pull")));
+    }
+
+    #[test]
+    fn action_row_run_button_shows_on_hover_and_runs_without_moving_the_label() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let mut time = 0.0;
+        let mut draw = |app: &mut PullPilotApp,
+                        events: Vec<egui::Event>|
+         -> (egui::FullOutput, Vec<Op>) {
+            time += 0.05;
+            let mut ops = Vec::new();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("run_button_test_sidebar")
+                        .resizable(true)
+                        .default_width(320.0)
+                        .max_width(520.0)
+                        .show(ctx, |ui| app.projects_panel(ui, &mut ops));
+                },
+            );
+            (out, ops)
+        };
+        let (rest, _) = draw(&mut app, Vec::new());
+        let label = find_text(&rest, |t| t.starts_with("Restart")).unwrap();
+        assert_eq!(count_icon(&rest, ph::PLAY), 0);
+        let (hovered, _) = draw(&mut app, vec![egui::Event::PointerMoved(label.center())]);
+        assert_eq!(count_icon(&hovered, ph::PLAY), 1);
+        let label_after = find_text(&hovered, |t| t.starts_with("Restart")).unwrap();
+        assert!((label.min - label_after.min).length() < 0.01);
+        assert!((label.max - label_after.max).length() < 0.01);
+        let play = find_text(&hovered, |t| t == ph::PLAY).unwrap();
+        draw(&mut app, vec![egui::Event::PointerMoved(play.center())]);
+        draw(&mut app, vec![pointer_button(play.center(), true)]);
+        let (_, ops) = draw(&mut app, vec![pointer_button(play.center(), false)]);
+        assert_eq!(ops.iter().filter(|o| matches!(o, Op::Run(..))).count(), 1);
+        assert!(
+            ops.iter().any(
+                |o| matches!(o, Op::Run(g, a) if g == "g_example" && a == "a_example_restart")
+            ),
+            "the row's run button should run that row's action"
+        );
+    }
+
+    #[test]
+    fn run_bar_last_run_and_status_do_not_overlap() {
+        let ctx = headless_ctx();
+        let mut app = test_app();
+        let aid = app.config.groups[0].actions[0].id.clone();
+        let now = util::now_unix();
+        app.last_runs.actions.insert(
+            aid,
+            runs::RunRecord {
+                run_id: "run-test".into(),
+                started_at: now.saturating_sub(2),
+                finished_at: Some(now),
+                status: runs::RunStatus::Succeeded,
+                exit_code: Some(0),
+            },
+        );
+        app.status = Some((
+            "Started 'Project / Update Bot' in Windows Terminal".into(),
+            false,
+        ));
+        // Narrow central panel like the real editor next to the sidebar.
+        let screen =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 520.0));
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut ops = Vec::new();
+                    app.editor_panel(ui, &mut ops);
+                });
+            },
+        );
+        let texts = output_texts(&out);
+        let last = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Last run"))
+            .expect("last-run label should render");
+        let status = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("Started"))
+            .expect("launch status should render");
+        assert!(
+            !last.1.intersects(status.1),
+            "last-run label overlaps launch status: {:?} vs {:?}",
+            last,
+            status
+        );
+        assert!(
+            last.1.right() <= status.1.left() + 0.5,
+            "last-run label must stay left of launch status: {:?} vs {:?}",
+            last,
+            status
+        );
     }
 }

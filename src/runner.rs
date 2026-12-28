@@ -345,13 +345,21 @@ fn build_steps(cmds: &[String]) -> Vec<Step> {
 }
 
 /// Remote script body: one command per line; `set -e` makes the first failing
-/// line end the session with that exit code when stop-on-error is on.
+/// line end the session with that exit code when stop-on-error is on. With
+/// stop-on-error off each line still runs (in the same shell, so `cd` persists)
+/// and the session exits with the first failing line's code so the action is
+/// reported as failed.
 fn remote_body(commands: &[String], stop_on_error: bool) -> String {
-    let mut body = String::new();
     if stop_on_error {
-        body.push_str("set -e\n");
+        return format!("set -e\n{}", commands.join("\n"));
     }
-    body.push_str(&commands.join("\n"));
+    let mut body = String::new();
+    body.push_str("__pp_fail=0\n");
+    body.push_str("__pp_step() { eval \"$1\"; __pp_rc=$?; if [ $__pp_rc -ne 0 ] && [ $__pp_fail -eq 0 ]; then __pp_fail=$__pp_rc; fi; return 0; }\n");
+    for c in commands {
+        body.push_str(&format!("__pp_step {}\n", bash_sq(c)));
+    }
+    body.push_str("exit $__pp_fail");
     body
 }
 
@@ -419,22 +427,39 @@ pub fn resolve_distro<'a>(action: &'a Action, settings: &'a Settings) -> Option<
 
 /// Script for an action: PowerShell for local actions, bash for WSL actions.
 pub fn generate_script(group: &Group, action: &Action, distro: Option<&str>) -> Result<String, String> {
+    generate_script_for_run(group, action, distro, None)
+}
+
+/// Like `generate_script`, but embeds the path the script writes its exit code
+/// to when the action finishes (`<run-id>.result`; for WSL this is the path
+/// inside the distro, e.g. `/mnt/c/...`).
+fn generate_script_for_run(
+    group: &Group,
+    action: &Action,
+    distro: Option<&str>,
+    result_path: Option<&str>,
+) -> Result<String, String> {
     if action.wsl {
         let d = distro
             .map(str::trim)
             .filter(|d| !d.is_empty())
             .ok_or_else(|| "No WSL distro selected for this action".to_string())?;
-        Ok(wsl_script(group, action, d))
+        Ok(wsl_script_for_run(group, action, d, result_path))
     } else {
-        Ok(native_script(group, action))
+        Ok(native_script_for_run(group, action, result_path))
     }
 }
 
 pub fn native_script(group: &Group, action: &Action) -> String {
+    native_script_for_run(group, action, None)
+}
+
+fn native_script_for_run(group: &Group, action: &Action, result_path: Option<&str>) -> String {
     let cmds = clean_commands(action);
     let steps = build_steps(&cmds);
     let n = steps.len();
     let title = format!("=== PullPilot · {} / {} ===", single_line(&group.name), single_line(&action.name));
+    let result_path = result_path.unwrap_or("");
     let mut s = String::new();
     s.push_str("# PullPilot generated script - do not edit (regenerated on every run)\n");
     s.push_str(&format!("# Action: {}\n", action_label(&group.name, &action.name)));
@@ -442,6 +467,9 @@ pub fn native_script(group: &Group, action: &Action) -> String {
     s.push_str("$ErrorActionPreference = 'Continue'\n");
     s.push_str(&format!("$__pp_stop_on_error = ${}\n", if action.stop_on_error { "true" } else { "false" }));
     s.push_str(&format!("$__pp_keep_open = ${}\n", if action.keep_open { "true" } else { "false" }));
+    s.push_str(&format!("$__pp_result_path = {}\n", ps_sq(result_path)));
+    s.push_str("$__pp_failed_rc = 0\n");
+    s.push_str("$__pp_stopped = $false\n");
     // The exit code is passed back through a script-scope variable, never through the
     // function's output stream: anything a user command prints would end up in it.
     s.push_str("$__pp_rc = 0\n\n");
@@ -480,21 +508,39 @@ pub fn native_script(group: &Group, action: &Action) -> String {
             "        Write-Host ({} + \" $__pp_step_rc\") -ForegroundColor Red\n",
             ps_sq(&format!("{prefix} failed with exit code"))
         ));
+        s.push_str("        if ($script:__pp_failed_rc -eq 0) { $script:__pp_failed_rc = $__pp_step_rc }\n");
         s.push_str("        if ($__pp_stop_on_error) {\n");
         s.push_str(&format!(
             "            Write-Host {} -ForegroundColor Red\n",
             ps_sq("Stopped: stop-on-error is enabled for this action.")
         ));
+        s.push_str("            $script:__pp_stopped = $true\n");
         s.push_str("            $script:__pp_rc = $__pp_step_rc\n            return\n        }\n    }\n");
     }
 
-    s.push_str("\n    $script:__pp_rc = 0\n}\n\n");
+    s.push_str("\n    if ($script:__pp_failed_rc -ne 0) {\n");
+    s.push_str("        $script:__pp_rc = $script:__pp_failed_rc\n");
+    s.push_str("    } else {\n        $script:__pp_rc = 0\n    }\n");
+    s.push_str("}\n\n");
     s.push_str("Invoke-PullPilotAction\n");
     s.push_str("Write-Host ''\n");
     s.push_str("if ($__pp_rc -eq 0) {\n");
     s.push_str("    Write-Host '=== Action finished successfully ===' -ForegroundColor Green\n");
-    s.push_str("} else {\n");
+    s.push_str("} elseif ($__pp_stopped) {\n");
     s.push_str("    Write-Host \"=== Action stopped (exit code $__pp_rc) ===\" -ForegroundColor Red\n");
+    s.push_str("} else {\n");
+    s.push_str("    Write-Host \"=== Action finished with errors (exit code $__pp_rc) ===\" -ForegroundColor Red\n");
+    s.push_str("}\n");
+    // Record the result before any keep-open wait: the tab may stay open for
+    // minutes, but the action's status is known as soon as its commands finish.
+    s.push_str("if ($__pp_result_path -ne '') {\n");
+    s.push_str("    try {\n");
+    s.push_str("        $__pp_result_tmp = \"$__pp_result_path.tmp\"\n");
+    s.push_str("        $__pp_result_text = \"{0} {1}\" -f $__pp_rc, [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\n");
+    s.push_str("        [System.IO.File]::WriteAllText($__pp_result_tmp, $__pp_result_text)\n");
+    s.push_str("        [System.IO.File]::Copy($__pp_result_tmp, $__pp_result_path, $true)\n");
+    s.push_str("        Remove-Item -LiteralPath $__pp_result_tmp -Force -ErrorAction SilentlyContinue\n");
+    s.push_str("    } catch { }\n");
     s.push_str("}\n");
     s.push_str("if ($__pp_keep_open) {\n");
     s.push_str("    Write-Host ''\n");
@@ -505,17 +551,30 @@ pub fn native_script(group: &Group, action: &Action) -> String {
 }
 
 pub fn wsl_script(group: &Group, action: &Action, distro: &str) -> String {
+    wsl_script_for_run(group, action, distro, None)
+}
+
+fn wsl_script_for_run(
+    group: &Group,
+    action: &Action,
+    distro: &str,
+    result_path: Option<&str>,
+) -> String {
     let cmds = clean_commands(action);
     let steps = build_steps(&cmds);
     let n = steps.len();
     let title = format!("=== PullPilot · {} / {} ===", single_line(&group.name), single_line(&action.name));
+    let result_path = result_path.unwrap_or("");
     let mut s = String::new();
     s.push_str("#!/usr/bin/env bash\n");
     s.push_str("# PullPilot generated script - do not edit (regenerated on every run)\n");
     s.push_str(&format!("# Action: {} (WSL: {})\n", action_label(&group.name, &action.name), single_line(distro)));
     s.push_str(&format!("# Generated: {}\n\n", util::utc_stamp(util::now_unix())));
     s.push_str(&format!("__pp_stop_on_error={}\n", if action.stop_on_error { 1 } else { 0 }));
-    s.push_str(&format!("__pp_keep_open={}\n\n", if action.keep_open { 1 } else { 0 }));
+    s.push_str(&format!("__pp_keep_open={}\n", if action.keep_open { 1 } else { 0 }));
+    s.push_str(&format!("__pp_result_path={}\n", bash_sq(result_path)));
+    s.push_str("__pp_failed_rc=0\n");
+    s.push_str("__pp_stopped=0\n\n");
     s.push_str("__pp_run() {\n");
     s.push_str("    echo \"\"\n");
     s.push_str(&format!("    printf '\\033[1;33m%s\\033[0m\\n' {}\n", bash_sq(&title)));
@@ -548,22 +607,34 @@ pub fn wsl_script(group: &Group, action: &Action, distro: &str) -> String {
             "        printf '\\033[1;31m%s\\033[0m\\n' \"{} failed with exit code $__pp_step_rc\"\n",
             prefix
         ));
+        s.push_str("        if [ \"$__pp_failed_rc\" = \"0\" ]; then __pp_failed_rc=$__pp_step_rc; fi\n");
         s.push_str("        if [ \"$__pp_stop_on_error\" = \"1\" ]; then\n");
         s.push_str(&format!(
             "            printf '\\033[1;31m%s\\033[0m\\n' {}\n",
             bash_sq("Stopped: stop-on-error is enabled for this action.")
         ));
+        s.push_str("            __pp_stopped=1\n");
         s.push_str("            return $__pp_step_rc\n        fi\n    fi\n");
     }
 
-    s.push_str("\n    return 0\n}\n\n");
+    s.push_str("\n    if [ \"$__pp_failed_rc\" != \"0\" ]; then\n");
+    s.push_str("        return $__pp_failed_rc\n    fi\n");
+    s.push_str("    return 0\n}\n\n");
     s.push_str("__pp_run\n");
     s.push_str("__pp_rc=$?\n");
     s.push_str("echo \"\"\n");
     s.push_str("if [ $__pp_rc -eq 0 ]; then\n");
     s.push_str("    printf '\\033[1;32m%s\\033[0m\\n' '=== Action finished successfully ==='\n");
-    s.push_str("else\n");
+    s.push_str("elif [ \"$__pp_stopped\" = \"1\" ]; then\n");
     s.push_str("    printf '\\033[1;31m%s\\033[0m\\n' \"=== Action stopped (exit code $__pp_rc) ===\"\n");
+    s.push_str("else\n");
+    s.push_str("    printf '\\033[1;31m%s\\033[0m\\n' \"=== Action finished with errors (exit code $__pp_rc) ===\"\n");
+    s.push_str("fi\n");
+    // Record the result before keep-open turns the tab into a bare bash shell:
+    // the action's status is known as soon as its commands finish.
+    s.push_str("if [ -n \"$__pp_result_path\" ]; then\n");
+    s.push_str("    __pp_result_tmp=\"$__pp_result_path.tmp\"\n");
+    s.push_str("    printf '%s %s\\n' \"$__pp_rc\" \"$(date +%s)\" > \"$__pp_result_tmp\" && mv -f \"$__pp_result_tmp\" \"$__pp_result_path\" || rm -f \"$__pp_result_tmp\"\n");
     s.push_str("fi\n");
     s.push_str("if [ \"$__pp_keep_open\" = \"1\" ]; then\n");
     s.push_str("    echo \"\"\n");
@@ -580,7 +651,9 @@ static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 pub struct Prepared {
     pub title: String,
+    pub run_id: String,
     pub script_path: PathBuf,
+    pub result_path: PathBuf,
     pub script: String,
     pub argv: Vec<String>,
     pub wsl_path: Option<String>,
@@ -606,8 +679,6 @@ pub fn prepare(settings: &Settings, group: &Group, action: &Action) -> Result<Pr
         None
     };
 
-    let script = generate_script(group, action, distro.as_deref())?;
-
     let dir = crate::paths::runs_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     prune_runs(&dir, settings.keep_run_scripts_days);
@@ -615,7 +686,16 @@ pub fn prepare(settings: &Settings, group: &Group, action: &Action) -> Result<Pr
     let ext = if action.wsl { "sh" } else { "ps1" };
     let stamp = util::utc_stamp(util::now_unix()).replace(' ', "-").replace(':', "");
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("run-{}-{}-{}.{}", stamp, std::process::id(), seq, ext));
+    let run_id = format!("run-{}-{}-{}", stamp, std::process::id(), seq);
+    let path = dir.join(format!("{run_id}.{ext}"));
+    let result_path = dir.join(format!("{run_id}.result"));
+
+    let result_target = if let Some(d) = &distro {
+        Some(wsl::to_wsl_path(d, &result_path)?)
+    } else {
+        Some(result_path.to_string_lossy().to_string())
+    };
+    let script = generate_script_for_run(group, action, distro.as_deref(), result_target.as_deref())?;
     fs::write(&path, script.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
 
     let title = util::sanitize_title(&format!("PullPilot · {} / {}", group.name, action.name));
@@ -637,7 +717,7 @@ pub fn prepare(settings: &Settings, group: &Group, action: &Action) -> Result<Pr
         (argv, None)
     };
 
-    Ok(Prepared { title, script_path: path, script, argv, wsl_path })
+    Ok(Prepared { title, run_id, script_path: path, result_path, script, argv, wsl_path })
 }
 
 /// Full `wt.exe` argv for a prepared action.
@@ -678,41 +758,55 @@ pub fn run_action(settings: &Settings, group: &Group, action: &Action) -> Result
     use std::os::windows::process::CommandExt;
     let prepared = prepare(settings, group, action)?;
     let label = action_label(&group.name, &action.name);
+    let started_at = util::now_unix();
+    if let Err(e) = crate::runs::mark_running(&action.id, &prepared.run_id, started_at) {
+        util::log_line(&format!("could not record run start for \"{label}\": {e}"));
+    }
+    let launch_failed = |msg: String| -> Result<String, String> {
+        let _ = crate::runs::mark_launch_failed(&action.id, &prepared.run_id, started_at);
+        Err(msg)
+    };
     match find_wt() {
         Some(wt) => {
             let mut line = terminal_command_line(&prepared, settings, &wt);
             let program = line.remove(0);
-            Command::new(&program)
+            match Command::new(&program)
                 .args(&line)
                 .creation_flags(util::CREATE_NO_WINDOW)
                 .spawn()
-                .map_err(|e| format!("could not start Windows Terminal ({program}): {e}"))?;
-            util::log_line(&format!(
-                "run \"{label}\" via wt -w {} script={}",
-                settings.wt_window_mode.flag(),
-                prepared.script_path.display()
-            ));
-            Ok(format!("Started '{}' in Windows Terminal", label))
+            {
+                Ok(_) => {
+                    util::log_line(&format!(
+                        "run \"{label}\" via wt -w {} script={}",
+                        settings.wt_window_mode.flag(),
+                        prepared.script_path.display()
+                    ));
+                    Ok(format!("Started '{}' in Windows Terminal", label))
+                }
+                Err(e) => launch_failed(format!("could not start Windows Terminal ({program}): {e}")),
+            }
         }
         None => {
-            let program = prepared
-                .argv
-                .first()
-                .ok_or_else(|| "WSL template expanded to an empty command".to_string())?
-                .clone();
-            Command::new(&program)
+            let Some(program) = prepared.argv.first().cloned() else {
+                return launch_failed("WSL template expanded to an empty command".to_string());
+            };
+            match Command::new(&program)
                 .args(&prepared.argv[1..])
                 .creation_flags(util::CREATE_NEW_CONSOLE)
                 .spawn()
-                .map_err(|e| format!("could not start {program}: {e}"))?;
-            util::log_line(&format!(
-                "run \"{label}\" without wt (plain console) script={}",
-                prepared.script_path.display()
-            ));
-            Ok(format!(
-                "Started '{}' (Windows Terminal not found, used a plain console)",
-                label
-            ))
+            {
+                Ok(_) => {
+                    util::log_line(&format!(
+                        "run \"{label}\" without wt (plain console) script={}",
+                        prepared.script_path.display()
+                    ));
+                    Ok(format!(
+                        "Started '{}' (Windows Terminal not found, used a plain console)",
+                        label
+                    ))
+                }
+                Err(e) => launch_failed(format!("could not start {program}: {e}")),
+            }
         }
     }
 }
@@ -725,7 +819,7 @@ fn prune_runs(dir: &Path, days: u32) {
             let p = e.path();
             let ours = p
                 .extension()
-                .map(|x| x == "ps1" || x == "sh")
+                .map(|x| x == "ps1" || x == "sh" || x == "result")
                 .unwrap_or(false);
             if !ours || !p.is_file() {
                 continue;
@@ -908,16 +1002,17 @@ Invoke-PullPilotAction
         assert!(!stdout.contains("NEVER"), "step 3 must not run after a failure:\n{stdout}");
         assert!(stdout.contains("Action stopped (exit code 1)"), "{stdout}");
 
-        // stop_on_error = false: all three run and the script ends successfully
+        // stop_on_error = false: all three run, but the action still ends as failed
         a.stop_on_error = false;
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
         // run from the folder with a relative name: a native Windows process cannot hand
         // an MSYS bash a C:\... path
         let out = std::process::Command::new("bash").arg("run.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
         assert!(stdout.contains("NEVER"), "{stdout}");
-        assert!(stdout.contains("Action finished successfully"), "{stdout}");
+        assert!(stdout.contains("Action finished with errors (exit code 1)"), "{stdout}");
+        assert!(!stdout.contains("Action finished successfully"), "{stdout}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -956,9 +1051,10 @@ Invoke-PullPilotAction
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        assert_eq!(out.status.code(), Some(3), "{stdout}");
         assert!(stdout.contains("NEVER"), "{stdout}");
-        assert!(stdout.contains("Action finished successfully"), "{stdout}");
+        assert!(stdout.contains("Action finished with errors (exit code 3)"), "{stdout}");
+        assert!(!stdout.contains("Action finished successfully"), "{stdout}");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -994,7 +1090,9 @@ Invoke-PullPilotAction
     fn terminal_line_uses_window_mode_and_title() {
         let prepared = Prepared {
             title: "PullPilot · G / A".into(),
+            run_id: "run-test-1".into(),
             script_path: PathBuf::from(r"C:\x\run.ps1"),
+            result_path: PathBuf::from(r"C:\x\run-test-1.result"),
             script: String::new(),
             argv: vec!["powershell.exe".into(), "-File".into(), r"C:\x\run.ps1".into()],
             wsl_path: None,
@@ -1119,11 +1217,15 @@ Invoke-PullPilotAction
         a.wsl = true;
         a.stop_on_error = false;
         let s = wsl_script(&group(), &a, "Ubuntu");
-        assert!(
-            s.contains("    ssh -t example-host '\"$SHELL\" -lic '\\''false\necho done'\\'''\n"),
-            "{s}"
-        );
+        // each remote line is run through __pp_step so a failure is remembered
+        // while the rest still runs, and the session exits with the first failure
+        assert!(s.contains("__pp_step"), "{s}");
+        assert!(s.contains("exit $__pp_fail"), "{s}");
         assert!(!s.contains("set -e"), "{s}");
+        assert_eq!(
+            remote_body(&["false".into(), "echo done".into()], false),
+            "__pp_fail=0\n__pp_step() { eval \"$1\"; __pp_rc=$?; if [ $__pp_rc -ne 0 ] && [ $__pp_fail -eq 0 ]; then __pp_fail=$__pp_rc; fi; return 0; }\n__pp_step 'false'\n__pp_step 'echo done'\nexit $__pp_fail"
+        );
     }
 
     #[test]
@@ -1395,9 +1497,160 @@ Invoke-PullPilotAction
         assert_eq!(out.status.code(), Some(7), "{stdout}");
         assert!(stdout.contains("failed with exit code 7"), "{stdout}");
         assert!(stdout.contains("Action stopped (exit code 7)"), "{stdout}");
-        // "echo NEVER" is part of the remote script, not a locally run step
+        // echo NEVER is part of the remote script, not a locally run step
         assert!(!stdout.contains("[2/"), "{stdout}");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_script_writes_result_file_before_keep_open_and_marks_any_failure() {
+        if !have("powershell.exe", "-NoLogo") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-native-result-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let script_path = base.join("run.ps1");
+        let result_path = base.join("run.result");
+        let result_str = result_path.to_string_lossy().to_string();
+
+        // keep-open stays on, but the result must be written before the Read-Host pause
+        let mut a = action(&["Write-Output ok", "cmd /c exit 4", "Write-Output NEVER"]);
+        a.keep_open = true;
+        let s = native_script_for_run(&group(), &a, Some(&result_str));
+        assert!(s.find("WriteAllText").unwrap() < s.find("Read-Host").unwrap(), "{s}");
+
+        // stop-on-error on: stops at the failing step, writes exit code 4
+        a.keep_open = false;
+        std::fs::write(&script_path, native_script_for_run(&group(), &a, Some(&result_str))).unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("NEVER"));
+        let (code, ts) = crate::runs::parse_result(&std::fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert_eq!(code, 4);
+        assert!(ts > 0);
+
+        // stop-on-error off: later commands still run, result still records failed
+        a.stop_on_error = false;
+        a.commands = vec![
+            crate::config::Command::new("Write-Output ok"),
+            crate::config::Command::new("cmd /c exit 4"),
+            crate::config::Command::new("Write-Output AFTER"),
+        ];
+        let _ = std::fs::remove_file(&result_path);
+        std::fs::write(&script_path, native_script_for_run(&group(), &a, Some(&result_str))).unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script_path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(4), "{stdout}");
+        assert!(stdout.contains("AFTER"), "{stdout}");
+        assert!(stdout.contains("Action finished with errors (exit code 4)"), "{stdout}");
+        let (code, _) = crate::runs::parse_result(&std::fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert_eq!(code, 4);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wsl_script_writes_result_file_before_keep_open_and_marks_any_failure() {
+        if !have("bash", "-c") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-wsl-result-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let script_path = base.join("run.sh");
+
+        let mut a = action(&["echo ok", "false", "echo AFTER"]);
+        a.wsl = true;
+        a.stop_on_error = false;
+        a.keep_open = true;
+        let s = wsl_script_for_run(&group(), &a, "Ubuntu", Some("run.result"));
+        assert!(s.find("mv -f").unwrap() < s.find("exec bash -i").unwrap(), "{s}");
+
+        a.keep_open = false;
+        std::fs::write(&script_path, wsl_script_for_run(&group(), &a, "Ubuntu", Some("run.result"))).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("run.sh")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains("AFTER"), "{stdout}");
+        assert!(stdout.contains("Action finished with errors (exit code 1)"), "{stdout}");
+        let (code, ts) = crate::runs::parse_result(&std::fs::read_to_string(base.join("run.result")).unwrap()).unwrap();
+        assert_eq!(code, 1);
+        assert!(ts > 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_body_without_set_e_runs_every_line_and_exits_with_first_failure() {
+        if !have("bash", "-c") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-remote-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("remote.sh");
+        let body = remote_body(&["false".into(), "echo AFTER".into()], false);
+        std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("remote.sh")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert!(stdout.contains("AFTER"), "{stdout}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ssh_step_writes_the_remote_exit_code_to_the_result_file() {
+        if !have("bash", "-c") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("pp-ssh-result-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("run.sh");
+        let mut a = action(&["ssh example-host", "cd ~/example-project", "fail-here", "echo NEVER"]);
+        a.wsl = true;
+        a.keep_open = false;
+        std::fs::write(
+            &path,
+            wsl_script_for_run(&group(), &a, "Ubuntu", Some("run.result")),
+        )
+        .unwrap();
+        let driver = base.join("driver.sh");
+        std::fs::write(
+            &driver,
+            concat!(
+                "ssh() { case \"$*\" in *fail*) return 7 ;; esac; return 0; }\n",
+                ". ./run.sh\n"
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("driver.sh")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert_eq!(out.status.code(), Some(7), "{stdout}");
+        let (code, _) = crate::runs::parse_result(&std::fs::read_to_string(base.join("run.result")).unwrap()).unwrap();
+        assert_eq!(code, 7);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -7,46 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- Run actions without leaving the sidebar: hovering an action row shows a play button that runs that action (and selects it), **Ctrl+Enter** runs the selected action (also while typing in a command field), and **Ctrl+K** opens a search palette over all actions — typing filters by group name, action name or command text, Up/Down move, Enter (or a click) runs the highlighted action, and Esc closes it.
-- Last-run status for every action: the sidebar row shows a compact `14:32 ok` / `14:32 failed` / `running` label (hover shows the exit code) and the bottom run bar shows `Last run 14:32 · succeeded` / `failed (exit 3)` / `Running since 14:32…`. Statuses are persisted in `%LOCALAPPDATA%\PullPilot\last-runs.json` and are updated from a tiny `<run-id>.result` file that each generated script writes (exit code + finish time) after its commands finish and *before* any keep-open wait or interactive bash, so "Keep terminal tab open when done" does not delay the status. Works for local PowerShell, WSL, and SSH blocks (ssh's exit code is recorded).
-- Drag-and-drop reordering in the editor sidebar and command list: drag a group heading's grip to reorder groups, drag an action's grip to reorder it or move it to another group, and drag a command's grip to reorder commands. **Alt+Up/Down** still reorders the selected action (crossing group boundaries at the edges) or the focused command. A drop indicator line shows where the item will land.
-- **Undo** notice after deleting a group, action or command: it appears near the bottom of the window for a few seconds and restores the deleted item (with its position, commands and settings) when clicked.
-- Hover/focus-only row buttons: the sidebar group delete button and the command duplicate/delete buttons appear when the pointer hovers the row or the row has keyboard focus, with their space always reserved so the layout never shifts.
-- Group headings in the sidebar are plain text headings; double-click one to rename it in place (Enter/blur commits, Escape cancels).
-- Per-command enable/disable checkbox in the editor: an unchecked command stays in the list (dimmed) but is skipped by both the PowerShell and bash script generators. In `config.json` an enabled command stays a plain string and a disabled one is stored as `{"text": "...", "enabled": false}`; both forms load.
-- Search box above the sidebar actions list, matching group names, action names and command text (case-insensitive).
-- Duplicate command: a button on each command row and a right-click menu on command rows (**Duplicate command**, **Delete command**). A duplicate is inserted right below the original and keeps its enabled state. **Ctrl+D** while a command's text box is focused duplicates that command.
-- **Duplicate action** button in the action editor header (and the sidebar right-click menu, formerly **Duplicate**): copies the action with all its commands and settings, gives it a new id and names it `<name> (copy)` (`(copy 2)`, `(copy 3)` for further copies), inserts it right below the original and selects it.
-- Icon buttons across the editor (duplicate, move up/down, delete, add) now use the Phosphor icon set (`egui-phosphor` 0.7, matching egui 0.29) with tooltips on every icon button.
-- MIT license (`LICENSE`) with `license = "MIT"` in `Cargo.toml` and a License section in the README.
-- SSH blocks: a bare `ssh [options] host` line followed by more command lines now runs those lines on the remote host in one interactive login shell (`ssh -t user@host '"$SHELL" -lic …'`) instead of blocking in an interactive session. `-t` is inserted unless `-t`/`-T` is already present; with *Stop on first error* on, the remote script starts with `set -e` and ssh's exit code fails the action. Works for local (PowerShell) and WSL (bash) actions.
+
+- GitHub Actions builds Windows installers for version tags and attaches them to published releases.
+- Run actions from the sidebar, with `Ctrl+Enter`, or through the `Ctrl+K` search palette. The editor shows each action's last-run status and exit code.
+- Search actions, reorder groups and commands by dragging, and drag actions between groups. Double-click a group heading to rename it.
+- Disable commands without deleting them, duplicate actions or commands, and undo deletions.
+- Run multiple remote commands in one SSH session by placing them below a bare `ssh` line.
+- Include the MIT license in the source and installer.
 
 ### Changed
-- The action's run options (**Run in WSL**, **Distro**, **Local directory**, **Stop on first error**, **Keep terminal tab open**) are collapsed into one summary row; click **Edit** to show the aligned fields and **Done** to collapse them again.
-- **Duplicate action** and **Delete action** moved into a **…** menu in the action editor header instead of sitting beside the action name.
-- **Enter** in a command row adds a new row below the caret (splitting the command there); pasting text with multiple lines creates one command row per line. Command-row checkboxes are vertically centred with their text fields, and disabled rows dim the whole row (drag handle, number and controls included).
-- With **Stop on first error** off, an action now ends as **failed** when any command returns a non-zero exit code (previously later commands still ran but the action ended as successful). Every command still runs, including lines inside a remote SSH block; the status shows failed with the first failing exit code.
-- New application icon: a `#D4621A` rounded square (about 22% corner radius) with two thick, round-capped `#120B06` right-pointing chevrons, generated by `scripts/make_icon.py` for 16, 20, 24, 32, 40, 48, 64 and 256 px. The 16–24 px entries use thicker, pixel-grid-aligned strokes with a clear gap so the chevrons stay separate. The same icon is embedded in the exe, used by the tray, window/taskbar and installer, and the generator also writes `dist/pullpilot-icon-preview.png`.
-- New dark warm-brown editor theme, defined in one module (`src/theme.rs`) and applied through egui `Visuals`: background `#120B06` (main area, header, bottom bar), surface `#1B120C` (sidebar group cards, buttons), input `#0A0604`, border `#33241A`, primary `#D4621A`, on-primary `#120B06`, active `#F4AE52`, text `#FEF3E2`, muted `#B5A08A`, destructive `#FF6B6B`. The window/app icon, checkboxes, dropdowns, scrollbars and text selection use the palette. The header no longer shows the app title: the Actions and Settings tabs start at the left content edge, labels are centred in their buttons, and the selected tab's 2 px active underline is exactly as wide as its label. Sidebar action rows are full-width with a 15% active fill and 3 px left bar when selected, and a 6% text-colour fill on hover (text and buttons do not shift between states). The sidebar shares the main background and is separated from the editor by a 1 px border; the bottom Run bar uses the main background with only a 1 px top border (no filled panel). Helper text is 11 px.
-- The sidebar and editor now use the term **Group** consistently: the sidebar title is **Groups**, the editor header says **Group:**, and the seeded example is **Example group** (no more "Projects" / "Project" wording in the UI).
-- The editor now shows each SSH block visually: a framed group headed `On: <host> (SSH)` containing the ssh line and its commands indented below, while local commands stay unframed. A disabled ssh line dims the header and explains in a tooltip that its commands are skipped.
-- Unchecked commands are dimmed more strongly, and disabling an ssh line dims the whole block below it (including still-checked sub-commands, with a tooltip explaining they are skipped).
-- An `exit` line (`exit`, `exit 0`, `exit;`) closes an SSH block as a PullPilot marker and is not sent to the host: the remote shell ends naturally after the commands above it, and the lines after `exit` are treated as ordinary local commands again (or the start of another SSH block). This avoids a closing `exit` being reported as a failed SSH step, and with stop-on-error off it no longer bypasses the remote wrapper's recorded failure status. Disabling an ssh line skips its block only up to the enabled `exit`, so later lines still run; a disabled `exit` does not close the block.
-- A stray `exit` outside any SSH block now ends the action cleanly without being written into the generated script, so PullPilot still writes the run result instead of leaving the action stuck as "running".
-- The action field previously labelled **Working directory** is now **Local directory**, since it applies to local lines before the first SSH block (the `cwd` config key is unchanged).
-- The **Delete action** button moved from the sidebar action row into the action editor page (still with a confirmation prompt), so the sidebar is for picking actions and the editor is where an action is edited or removed.
-- **Run action** now shows a green play icon (in the sidebar right-click menu and the bottom run bar); the **Delete action** button is ~25% taller so it sits better beside the action name field.
-- The seeded example group is now generic (`Example project` / `g_example`, working directory `~/example-project`) instead of a project-specific name, so a first-run config makes sense for any user.
+
+- Moved run options into an expandable summary, and moved action duplication and deletion into the editor's action menu.
+- Enter splits a command row at the caret. Pasting multiple lines adds one row per line.
+- Refreshed the app icon and editor theme. The editor now frames SSH blocks and dims skipped commands.
+- An action reports a failure if any command fails, even when **Stop on first error** is off.
+- Replaced project-specific examples with generic ones.
+- Rewrote the README around installation and first use, with separate user and developer guides.
 
 ### Fixed
-- Drag grips in the sidebar and command list now show the open-hand cursor on hover and the closed grabbing-hand cursor while dragging, and they no longer start text selection when dragging across rows.
-- `scripts\package.ps1` no longer relies on the scoop `ISCC.exe` shim (which can fail with "Could not create process" when launched from the app's terminal): it prefers the real `scoop\apps\inno-setup\current\ISCC.exe` (using `USERPROFILE`, `HOME` or `HOMEDRIVE`/`HOMEPATH`) and resolves any scoop shim it finds to its `.shim` target before running it, keeping the standard Inno Setup install paths as fallbacks.
-- Disabling a bare `ssh host` line now skips its entire block: the lines below it are no longer emitted as local commands in either the PowerShell or the bash script (previously they ran locally after the ssh line was filtered out). Covered by generator tests in both shells plus a real bash execution test.
-- The sidebar search box no longer widens the resizable Projects panel when the "Clear" button appears: the button and field are laid out right-to-left in one row so the field takes the exact remaining width (panel capped at 520 px). Added a headless egui test asserting the panel width stays stable while the search text changes.
-- The sidebar search box keeps focus after the first typed character: it now has a stable egui id, so the appearing "Clear" button no longer changes the auto-id and drops focus. Added a headless egui test typing "pull" one character per frame.
-- The Start Menu shortcut no longer forces `--gui`: it starts the tray daemon so the tray icon appears; if PullPilot is already running, launching it again opens or focuses the editor instead of exiting silently.
-- **Quit PullPilot** in the tray menu now also closes an open editor window (posted as `WM_CLOSE` so a pending config save is flushed first) instead of leaving the GUI process running.
-- `--gui` now only focuses a window owned by `pullpilot.exe`; another application whose title contains "PullPilot" (for example an editor opened on the repo folder) can no longer swallow the editor launch.
+
+- Disabling an SSH opener skips the entire remote block instead of running the block locally. An enabled `exit` closes the block; a local `exit` ends the action without skipping the saved run result.
+- Drag grips no longer select text, and the sidebar search keeps its focus and width while typing.
+- The Start Menu shortcut starts the tray app. Launching again opens the editor. Quitting from the tray closes the editor too, and `--gui` no longer focuses another app with the same window title.
+- Packaging resolves Scoop's Inno Setup shim to the actual compiler and rejects mismatched release versions.
 
 ## [0.1.0] - 2026-12-27
 

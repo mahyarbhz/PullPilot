@@ -1,10 +1,29 @@
 # Build the release exe and the Inno Setup installer into dist\.
-# Usage (from anywhere):  powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+param([string]$ExpectedTag)
+
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
-cargo build --release
+$metadata = cargo metadata --format-version 1 --no-deps --locked
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+$version = ($metadata | ConvertFrom-Json).packages[0].version
+$installer = 'installer\pullpilot.iss'
+$versionLine = '#define AppVersion "{0}"' -f $version
+if ((Get-Content -LiteralPath $installer) -cnotcontains $versionLine) {
+    throw "Set AppVersion in $installer to match Cargo.toml ($version)."
+}
+if ($ExpectedTag -and $ExpectedTag -cne "v$version") {
+    throw "Tag '$ExpectedTag' does not match Cargo.toml (expected v$version)."
+}
+
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+
+$exe = Get-Item -LiteralPath 'target\release\pullpilot.exe'
+if ($exe.VersionInfo.ProductVersion -cne $version -or $exe.VersionInfo.FileVersion -cne $version) {
+    throw "pullpilot.exe has missing or mismatched version resources. Check windres and assets/app.rc (expected $version)."
+}
 
 # Inno Setup's ISCC.exe: the real scoop install first, then standard locations,
 # then PATH. Scoop's shim launcher can fail to spawn ISCC (especially from a
@@ -46,7 +65,8 @@ if (-not $iscc) {
 }
 $iscc = Resolve-IsccShim $iscc
 
-& $iscc "installer\pullpilot.iss"
+& $iscc $installer
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+$setup = Get-Item -LiteralPath "dist\PullPilot-Setup-$version.exe"
 Write-Host ""
-Write-Host "Installer written to: $(Join-Path (Get-Location) 'dist')"
+Write-Host "Installer written to: $($setup.FullName)"

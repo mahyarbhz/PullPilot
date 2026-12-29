@@ -1,10 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents in this repo. `README.md` is the user-facing documentation — keep it in sync with behaviour changes.
-
-## What this is
-
-A single-binary Rust Windows tray app (~3,600 LOC, no runtime dependencies). A raw Win32 tray daemon (`Shell_NotifyIconW`) plus an egui editor that runs as `pullpilot.exe --gui`. Actions are ordered lists of plain PowerShell (local) or bash (*Run in WSL*) commands; PullPilot writes them to a script file and opens that file in Windows Terminal. No CI — verify locally.
+PullPilot is a Rust Windows tray app with a Win32 tray process and a separate egui editor (`pullpilot.exe --gui`). Start with [development](docs/development.md) for toolchain setup and release steps; verify changes locally even when the installer workflow is not triggered.
 
 ## Commands
 
@@ -31,9 +27,9 @@ A single-binary Rust Windows tray app (~3,600 LOC, no runtime dependencies). A r
 - Match the surrounding style. The repo is not `rustfmt`-clean — do not run `cargo fmt` across it or reformat files you touch.
 - Commands never go on `wt.exe`'s own command line; every run goes through a generated script file so `;` in user text cannot be split by Windows Terminal. Keep that invariant.
 - Local actions are Windows PowerShell 5.1 syntax (no `&&`, no `??`, no PowerShell 7-only parameters). WSL actions are bash. Keep the two generators at parity for step labels, exit-code checks, stop-on-error and keep-open.
-- Behaviour changes need a test that executes the generated script where possible (both shells are available on the dev machine), plus a `README.md` update.
+- For runner changes, exercise the generated script in the appropriate shell where possible. Update the [user guide](docs/usage.md) if behaviour changes.
 - Record user-visible changes in `CHANGELOG.md` under `[Unreleased]`.
-- The version is repeated in `Cargo.toml`, `installer/pullpilot.iss` (`#define AppVersion`) and `CHANGELOG.md` — bump all three together.
+- Follow the version checklist in [Development → Releases](docs/development.md#releases).
 - Leave changes uncommitted unless asked.
 
 ## Host pitfalls (Windows + MSYS bash)

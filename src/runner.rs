@@ -979,6 +979,16 @@ Invoke-PullPilotAction
         assert!(!s.contains("cd --"));
     }
 
+    fn bash() -> std::process::Command {
+        // The Windows runner may also have a System32 WSL bash stub.
+        let program = std::env::var_os("PULLPILOT_TEST_BASH").unwrap_or_else(|| "bash".into());
+        std::process::Command::new(program)
+    }
+
+    fn have_bash() -> bool {
+        bash().arg("--version").output().is_ok_and(|out| out.status.success())
+    }
+
     fn have(program: &str, arg: &str) -> bool {
         std::process::Command::new(program)
             .arg(arg)
@@ -990,7 +1000,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn wsl_script_runs_in_bash_stops_on_error_and_keeps_order() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return; // no bash on PATH (e.g. plain PowerShell session) - skip
         }
         let base = std::env::temp_dir().join(format!("pp-wsl-script-{}", std::process::id()));
@@ -1004,7 +1014,7 @@ Invoke-PullPilotAction
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
         // run from the folder with a relative name: a native Windows process cannot hand
         // an MSYS bash a C:\... path
-        let out = std::process::Command::new("bash").arg("run.sh").current_dir(&base).output().unwrap();
+        let out = bash().arg("run.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert_eq!(out.status.code(), Some(1), "script must exit with the failing code:\n{stdout}");
         assert!(stdout.contains("[1/3] echo 'x' \"y\""), "{stdout}");
@@ -1018,7 +1028,7 @@ Invoke-PullPilotAction
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
         // run from the folder with a relative name: a native Windows process cannot hand
         // an MSYS bash a C:\... path
-        let out = std::process::Command::new("bash").arg("run.sh").current_dir(&base).output().unwrap();
+        let out = bash().arg("run.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert_eq!(out.status.code(), Some(1), "{stdout}");
         assert!(stdout.contains("NEVER"), "{stdout}");
@@ -1336,7 +1346,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn wsl_script_disabled_ssh_block_never_runs_locally() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return;
         }
         let base = std::env::temp_dir().join(format!("pp-disabled-ssh-{}", std::process::id()));
@@ -1347,7 +1357,7 @@ Invoke-PullPilotAction
         a.keep_open = false;
         a.commands[1].enabled = false;
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
-        let out = std::process::Command::new("bash").arg("run.sh").current_dir(&base).output().unwrap();
+        let out = bash().arg("run.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert_eq!(out.status.code(), Some(0), "{stdout}");
         assert!(stdout.contains("LOCAL_OK"), "{stdout}");
@@ -1383,19 +1393,19 @@ Invoke-PullPilotAction
 
     #[test]
     fn stray_local_exit_finishes_the_action_and_writes_the_result() {
-        if !have("bash", "-c") || !have("powershell.exe", "-NoLogo") {
+        if !have_bash() || !have("powershell.exe", "-NoLogo") {
             return;
         }
         // Same shape as a real action: two ssh blocks closed with exit, plus a
         // leftover local exit at the end. The local exit must not terminate the
         // generated script before it records the run result.
         let mut a = action(&[
-            "ssh papatty",
-            "cd ~/papatty-bot",
+            "ssh example-host",
+            "cd ~/example-project",
             "git pull",
-            "pnpm pm2:deploy",
+            "bin/server update",
             "exit",
-            "ssh sistack",
+            "ssh example-backup",
             "exit",
             "exit",
         ]);
@@ -1417,7 +1427,7 @@ Invoke-PullPilotAction
             "ssh() { return 0; }\n. ./run.sh\n",
         )
         .unwrap();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg("driver.sh")
             .current_dir(&base)
             .output()
@@ -1559,7 +1569,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn wsl_script_sends_remote_lines_through_ssh_and_propagates_its_exit_code() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return;
         }
         let base = std::env::temp_dir().join(format!("pp-ssh-script-{}", std::process::id()));
@@ -1582,7 +1592,7 @@ Invoke-PullPilotAction
             ),
         )
         .unwrap();
-        let out = std::process::Command::new("bash").arg("driver.sh").current_dir(&base).output().unwrap();
+        let out = bash().arg("driver.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         assert!(
@@ -1597,7 +1607,7 @@ Invoke-PullPilotAction
         // a failing remote command stops the action with ssh's exit code
         a.commands = vec!["ssh example-host".into(), "cd ~/example-project".into(), "fail-here".into(), "echo NEVER".into()];
         std::fs::write(&path, wsl_script(&group(), &a, "Ubuntu")).unwrap();
-        let out = std::process::Command::new("bash").arg("driver.sh").current_dir(&base).output().unwrap();
+        let out = bash().arg("driver.sh").current_dir(&base).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         assert_eq!(out.status.code(), Some(7), "{stdout}");
         assert!(stdout.contains("failed with exit code 7"), "{stdout}");
@@ -1666,7 +1676,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn wsl_script_writes_result_file_before_keep_open_and_marks_any_failure() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return;
         }
         let base = std::env::temp_dir().join(format!("pp-wsl-result-{}", std::process::id()));
@@ -1683,7 +1693,7 @@ Invoke-PullPilotAction
 
         a.keep_open = false;
         std::fs::write(&script_path, wsl_script_for_run(&group(), &a, "Ubuntu", Some("run.result"))).unwrap();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg("run.sh")
             .current_dir(&base)
             .output()
@@ -1701,7 +1711,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn remote_body_without_set_e_runs_every_line_and_exits_with_first_failure() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return;
         }
         let base = std::env::temp_dir().join(format!("pp-remote-body-{}", std::process::id()));
@@ -1710,7 +1720,7 @@ Invoke-PullPilotAction
         let path = base.join("remote.sh");
         let body = remote_body(&["false".into(), "echo AFTER".into()], false);
         std::fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg("remote.sh")
             .current_dir(&base)
             .output()
@@ -1723,7 +1733,7 @@ Invoke-PullPilotAction
 
     #[test]
     fn ssh_step_writes_the_remote_exit_code_to_the_result_file() {
-        if !have("bash", "-c") {
+        if !have_bash() {
             return;
         }
         let base = std::env::temp_dir().join(format!("pp-ssh-result-{}", std::process::id()));
@@ -1747,7 +1757,7 @@ Invoke-PullPilotAction
             ),
         )
         .unwrap();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg("driver.sh")
             .current_dir(&base)
             .output()
